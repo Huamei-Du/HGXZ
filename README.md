@@ -416,6 +416,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 | 启动日志的 `出站代理` 和自己想的不一样 | 该行会说明代理来自 `config.json` 还是环境变量。若显示「直连」而你以为配了，检查变量名是否为 `HTTP_PROXY`/`HTTPS_PROXY`，以及是否写在了 compose 的 `environment` 里 |
 | 容器启动后立即退出并报 JSON 解析错误 | `config.json` 内容不合法或为空文件。检查文件是否为合法 JSON |
 | 日志出现 `SSL: WRONG_VERSION_NUMBER`，或**所有**地址都返回 `HTTP 404` | DNS 污染。确认 `HTTP_PROXY`/`HTTPS_PROXY` 已设置为局域网代理，且 `NO_PROXY` **不要**包含 `huangguoai.com` |
+| 分类页报「没有任何专辑链接」 | 站点把列表页改版了。报错里自带「页面结构」摘要：`bytes` 很大但 `SPA=n` 说明只是链接形状变了（本版已兼容 `/video/`、`/detail/`、`/v/<id>.html` 等常见写法，并会靠"卡片里有封面图"兜底）；`bytes` 很小且 `SPA=y` 说明整页交给前端渲染了，需要另接它的数据接口。摘要里若带「疑似新地址」就说明分类地址换了，核对后改 `site.categories[].path` |
 | 只有分类页 404（如 `.../ai-duanju/40/`），报错里带「site.categories[].path 写错」 | 分类路径写成了某一页的地址。`site.categories[].path` 只写到分类根（`/ai-duanju/`），页码由程序自己翻；带页码访问就是 404，且 12 个备用域名会给出同样的 404，所以现在遇到 4xx 会直接停下并指名道姓，不再挨个试域名 |
 | 日志出现 `HTTP 403 Forbidden` | 站点风控。程序现在会伪装真实 Chrome 指纹并在被拦后重建会话重试；若仍持续，可尝试换 `site.browser.profile`（如 `chrome136`）、调大 `site.request_interval`，或经代理出网 |
 | 日志出现 `BlockedError` / `请求被拦` | 同上，说明 CDN 识别到了异常流量。连续出现时先确认出网 IP 是否被站点拉黑 |

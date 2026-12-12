@@ -14,7 +14,8 @@ import time
 import re
 
 from .core import (Episode, build_episode_filename, category_label_matches,
-                   parse_category_panel, parse_detail_html, sanitize_filename,
+                   diagnose_category_page, parse_category_panel,
+                   parse_detail_html, sanitize_filename, suggest_category_path,
                    write_episode_nfo, write_tvshow_nfo)
 from .download import download_hls, probe_media, validate_media
 from .cover import valid_cover, write_cover
@@ -80,25 +81,56 @@ class Archiver:
                     out.append((album_id, category))
         return out
 
+    @staticmethod
+    def _page_candidates(base: str, page: int) -> list[str]:
+        """第 N 页的候选地址：站点改版时翻页形式经常跟着换。"""
+        if page == 1:
+            return [base]
+        clean = base.rstrip('/')
+        return [f'{clean}/{page}/', f'{clean}/?page={page}', f'{clean}/page/{page}/']
+
     def _discover_category(self, category: dict) -> list[int]:
         """翻完一个分类的所有分页，返回专辑 ID（去重、保序）。"""
+        base = category['path']
         page = 1
         category_ids: list[int] = []
         known_total: int | None = None
+        last_html = ''
         while page <= self.MAX_CATEGORY_PAGES:
-            path = category['path'] if page == 1 else category['path'].rstrip('/') + f'/{page}/'
-            try:
-                html = self.client.get_text(path)
-            except Exception as error:
+            ids: list[int] = []
+            for path in self._page_candidates(base, page):
+                try:
+                    html = self.client.get_text(path)
+                except Exception as error:
+                    if page == 1:
+                        raise
+                    LOG.warning('category=%s page=%d %s failed: %s',
+                                category['name'], page, path, error)
+                    continue
+                last_html = html
+                page_ids, page_total = parse_category_panel(html)
+                if page_total is not None:
+                    known_total = page_total
+                if page_ids:
+                    ids = page_ids
+                    break
+            if not ids:
                 if page == 1:
-                    raise
-                # 站点最后一页常常直接 404，或者翻页时偶发 5xx：已经抓到的不该丢。
-                LOG.warning('category=%s page=%d failed, keeping %d albums: %s',
-                            category['name'], page, len(category_ids), error)
+                    # 页面打得开但解析不到专辑：把结构摘要写进这一行，改版形态
+                    # （正常 HTML / 前端渲染空壳 / 换了链接形状）一眼可判。
+                    hint = suggest_category_path(last_html, category.get('name', ''), base)
+                    if not hint:
+                        try:
+                            hint = suggest_category_path(
+                                self.client.get_text('/'), category.get('name', ''), base)
+                        except Exception:
+                            hint = ''
+                    raise RuntimeError(
+                        f'分类页没有任何专辑链接（{base}），请确认 path 正确；'
+                        f'页面结构：{diagnose_category_page(last_html)}'
+                        + (f'；疑似新地址：{hint}（请核对后改配置）' if hint else ''))
+                # 后面几页没了就收工：站点最后一页常直接 404，已抓到的不该丢。
                 break
-            ids, page_total = parse_category_panel(html)
-            if page_total is not None:
-                known_total = page_total
             fresh = [i for i in ids if i not in category_ids]
             category_ids.extend(fresh)
             if not fresh:
@@ -112,9 +144,7 @@ class Archiver:
             LOG.warning('category=%s hit the %d-page cap, results may be incomplete',
                         category['name'], self.MAX_CATEGORY_PAGES)
         if not category_ids:
-            # 页面能打开但解析不到任何专辑：通常是 path 指到了别处（列表页改版、
-            # 带上了页码、或者干脆是个空页）。静默返回 0 部会让问题更难发现。
-            raise RuntimeError(f'分类页没有任何专辑链接（{category["path"]}），请确认 path 正确')
+            raise RuntimeError(f'分类页没有解析出任何专辑（{base}）')
         return category_ids
 
     def _album_dir(self, album, category: dict) -> Path:
