@@ -418,7 +418,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 | 日志出现 `SSL: WRONG_VERSION_NUMBER`，或**所有**地址都返回 `HTTP 404` | DNS 污染。确认 `HTTP_PROXY`/`HTTPS_PROXY` 已设置为局域网代理，且 `NO_PROXY` **不要**包含 `huangguoai.com` |
 | 分类页报「没有任何专辑链接」 | 站点把列表页改版了。报错里自带「页面结构」摘要：`bytes` 很大但 `SPA=n` 说明只是链接形状变了（本版已兼容 `/video/`、`/detail/`、`/v/<id>.html` 等常见写法，并会靠"卡片里有封面图"兜底）；`bytes` 很小且 `SPA=y` 说明整页交给前端渲染了，需要另接它的数据接口。摘要里若带「疑似新地址」就说明分类地址换了，核对后改 `site.categories[].path` |
 | 只有分类页 404（如 `.../ai-duanju/40/`），报错里带「site.categories[].path 写错」 | 分类路径写成了某一页的地址。`site.categories[].path` 只写到分类根（`/ai-duanju/`），页码由程序自己翻；带页码访问就是 404，且 12 个备用域名会给出同样的 404，所以现在遇到 4xx 会直接停下并指名道姓，不再挨个试域名 |
-| 日志出现 `HTTP 403 Forbidden` | 站点风控。程序现在会伪装真实 Chrome 指纹并在被拦后重建会话重试；若仍持续，可尝试换 `site.browser.profile`（如 `chrome136`）、调大 `site.request_interval`，或经代理出网 |
+| 日志出现 `HTTP 403 (forbidden)` | 1.2.1 起同一行会带 `server=…; body=…` 摘要：`body=Just a moment` / `cf-mitigated=challenge` 是 Cloudflare 挑战页（换出口 IP 或真实浏览器会话）；`server` 指向代理或 `body` 写明 rate limit 多为出口 IP 被拉黑，换代理节点即可。若所有备用域名同时 403，几乎都是出口被封而非指纹问题；也可先试换 `site.browser.profile`（如 `chrome136`）、调大 `site.request_interval` |
 | 日志出现 `BlockedError` / `请求被拦` | 同上，说明 CDN 识别到了异常流量。连续出现时先确认出网 IP 是否被站点拉黑 |
 | 日志出现 `未安装 curl_cffi，退化为 urllib 传输层` | 容器/环境里缺 `curl_cffi`，只能挡请求头级检测。重装依赖：`pip install "curl_cffi>=0.7"` |
 | 某集一直失败 | 剧集可能已下架，失败会进入 24 小时冷却。可在 WebUI 点「重置失败」立即重试 |

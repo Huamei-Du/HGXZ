@@ -31,6 +31,7 @@ import gzip
 import logging
 import os
 import random
+import re
 import threading
 import time
 import zlib
@@ -122,6 +123,35 @@ class HttpStatusError(RuntimeError):
         super().__init__(f'HTTP {status} for {_short(url)}')
         self.status = status
         self.url = url
+
+
+def _blocked_hint(headers, body: bytes = b'') -> str:
+    """把 403/429 响应里最有用的几项摘出来：谁在拦、拦的原话是什么。
+
+    只写一句 forbidden 时，分不清是 Cloudflare 的挑战页、站点自己的 WAF，
+    还是代理/出口 IP 被拉黑（三者的修法完全不同）。这段摘要会直接进日志。
+    """
+    parts: list[str] = []
+    try:
+        items = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    except Exception:
+        items = {}
+    server = items.get('server', '').strip()
+    if server:
+        parts.append(f'server={server[:40]}')
+    for key in ('cf-mitigated', 'cf-ray', 'x-blocked-by', 'x-waf-rule'):
+        if items.get(key):
+            parts.append(f'{key}={items[key][:24]}')
+    try:
+        raw = (body or b'').decode('utf-8', 'replace')
+    except Exception:
+        raw = ''
+    if raw:
+        text = re.sub(r'(?is)<(script|style)\b.*?</\1>|<[^>]+>', ' ', raw)
+        text = ' '.join(text.split())[:140]
+        if text:
+            parts.append(f'body={text}')
+    return (' | ' + '; '.join(parts)) if parts else ''
 
 
 def _site_of(url: str) -> str:
@@ -254,7 +284,13 @@ class BrowserSession:
             self._log_route()
 
     def _log_route(self) -> None:
-        """启动时把出站线路摊开写一行：配了代理却没生效，是最常见的“说不通”。"""
+        """启动时把出站线路摊开写一行：配了代理却没生效，是最常见的“说不通”。
+
+        被拦重建会话时也会走到这里，但线路信息不会变，只打一次即可。
+        """
+        if getattr(self, '_route_logged', False):
+            return
+        self._route_logged = True
         if self.proxy:
             LOG.info('出站代理: %s（来自 config.json 的 site.browser.proxy）',
                      _mask_proxy(self.proxy))
@@ -379,7 +415,8 @@ class BrowserSession:
             status = response.status_code
             if status in (403, 429):
                 raise BlockedError(
-                    f'HTTP {status} ({"forbidden" if status == 403 else "rate limited"})')
+                    f'HTTP {status} ({"forbidden" if status == 403 else "rate limited"})'
+                    + _blocked_hint(response.headers, (response.content or b'')[:4000]))
             if status >= 400:
                 raise HttpStatusError(status, url)
             return response.content
@@ -393,7 +430,14 @@ class BrowserSession:
         except Exception as exc:
             status = getattr(exc, 'code', None)
             if status in (403, 429):
-                raise BlockedError(f'HTTP {status}') from exc
+                body = b''
+                try:
+                    body = exc.read(4000) or b''
+                except Exception:
+                    pass
+                raise BlockedError(
+                    f'HTTP {status}'
+                    + _blocked_hint(getattr(exc, 'headers', None), body)) from exc
             raise
 
     @staticmethod
