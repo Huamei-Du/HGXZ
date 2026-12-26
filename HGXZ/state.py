@@ -18,7 +18,7 @@ class StateDB:
         self._lock = threading.RLock()
         self.conn.executescript('''
         CREATE TABLE IF NOT EXISTS albums (
-          id INTEGER PRIMARY KEY,
+          id TEXT PRIMARY KEY,
           category TEXT NOT NULL,
           title TEXT NOT NULL,
           episode_count INTEGER NOT NULL DEFAULT 0,
@@ -28,7 +28,7 @@ class StateDB:
           last_changed_at TEXT
         );
         CREATE TABLE IF NOT EXISTS episodes (
-          album_id INTEGER NOT NULL,
+          album_id TEXT NOT NULL,
           episode INTEGER NOT NULL,
           path TEXT NOT NULL,
           status TEXT NOT NULL,
@@ -39,6 +39,7 @@ class StateDB:
         ''')
         self.conn.commit()
         self._migrate()
+        self._migrate_text_ids()
 
     def _migrate(self) -> None:
         cols = {row[1] for row in self.conn.execute('PRAGMA table_info(albums)')}
@@ -50,12 +51,54 @@ class StateDB:
             self.conn.execute('ALTER TABLE episodes ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0')
             self.conn.commit()
 
+    def _migrate_text_ids(self) -> None:
+        """旧库的 albums.id / album_id 是 INTEGER PRIMARY KEY（数字 ID）。
+        新站换成 24 位十六进制字符串 ID，SQLite 的 INTEGER PRIMARY KEY 存不了
+        非数字文本，所以整表重建一次，把旧 ID 按文本原样迁过去。"""
+        cols = {row[1]: row[2] for row in self.conn.execute('PRAGMA table_info(albums)')}
+        if str(cols.get('id', '')).upper() == 'TEXT':
+            return
+        self.conn.executescript('''
+        ALTER TABLE albums RENAME TO albums_legacy;
+        ALTER TABLE episodes RENAME TO episodes_legacy;
+        CREATE TABLE albums (
+          id TEXT PRIMARY KEY,
+          category TEXT NOT NULL,
+          title TEXT NOT NULL,
+          episode_count INTEGER NOT NULL DEFAULT 0,
+          ended INTEGER NOT NULL DEFAULT 0,
+          directory TEXT NOT NULL DEFAULT '',
+          last_checked_at TEXT,
+          last_changed_at TEXT
+        );
+        CREATE TABLE episodes (
+          album_id TEXT NOT NULL,
+          episode INTEGER NOT NULL,
+          path TEXT NOT NULL,
+          status TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(album_id, episode)
+        );
+        INSERT INTO albums(id, category, title, episode_count, ended, directory,
+                           last_checked_at, last_changed_at)
+          SELECT CAST(id AS TEXT), category, title, episode_count, ended, directory,
+                 last_checked_at, last_changed_at FROM albums_legacy;
+        INSERT INTO episodes(album_id, episode, path, status, updated_at, size_bytes)
+          SELECT CAST(album_id AS TEXT), episode, path, status, updated_at, size_bytes
+          FROM episodes_legacy;
+        DROP TABLE albums_legacy;
+        DROP TABLE episodes_legacy;
+        ''')
+        self.conn.commit()
+
     @staticmethod
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat()
 
-    def upsert_album(self, album_id: int, category: str, title: str,
+    def upsert_album(self, album_id, category: str, title: str,
                      episode_count: int, ended: bool, directory: str = '') -> None:
+        album_id = str(album_id)
         now = self._now()
         with self._lock:
             self.conn.execute('''
@@ -70,8 +113,9 @@ class StateDB:
             ''', (album_id, category, title, episode_count, int(ended), directory, now, now))
             self.conn.commit()
 
-    def mark_episode(self, album_id: int, episode: int, path: str, status: str,
+    def mark_episode(self, album_id, episode: int, path: str, status: str,
                      size_bytes: int = 0) -> None:
+        album_id = str(album_id)
         with self._lock:
             self.conn.execute('''
               INSERT INTO episodes(album_id,episode,path,status,updated_at,size_bytes) VALUES(?,?,?,?,?,?)
@@ -80,35 +124,58 @@ class StateDB:
             ''', (album_id, episode, path, status, self._now(), max(0, int(size_bytes))))
             self.conn.commit()
 
-    def episode_done(self, album_id: int, episode: int) -> bool:
+    def episode_done(self, album_id, episode: int) -> bool:
         with self._lock:
             row = self.conn.execute(
                 'SELECT status,path FROM episodes WHERE album_id=? AND episode=?',
-                (album_id, episode)).fetchone()
+                (str(album_id), episode)).fetchone()
             return bool(row and row['status'] == 'done' and Path(row['path']).exists())
 
-    def episode_row(self, album_id: int, episode: int) -> sqlite3.Row | None:
+    def episode_row(self, album_id, episode: int) -> sqlite3.Row | None:
         with self._lock:
             return self.conn.execute(
                 'SELECT * FROM episodes WHERE album_id=? AND episode=?',
-                (album_id, episode)).fetchone()
+                (str(album_id), episode)).fetchone()
 
-    def episode_failed_at(self, album_id: int, episode: int) -> str | None:
+    def episode_failed_at(self, album_id, episode: int) -> str | None:
         with self._lock:
             row = self.conn.execute(
                 'SELECT status,updated_at FROM episodes WHERE album_id=? AND episode=?',
-                (album_id, episode)).fetchone()
+                (str(album_id), episode)).fetchone()
             return row['updated_at'] if row and row['status'] == 'failed' else None
 
-    def album_row(self, album_id: int) -> sqlite3.Row | None:
+    def album_row(self, album_id) -> sqlite3.Row | None:
         with self._lock:
-            return self.conn.execute('SELECT * FROM albums WHERE id=?', (album_id,)).fetchone()
+            return self.conn.execute('SELECT * FROM albums WHERE id=?',
+                                     (str(album_id),)).fetchone()
 
-    def album_is_complete(self, album_id: int, episode_count: int) -> bool:
+    def rekey_album(self, old_id, new_id) -> bool:
+        """把旧专辑（数字 ID）的整行记录与剧集记录改挂到新 ID（新站十六进制 ID），
+        这样复用旧目录时 WebUI 不会同一部剧出现两行。"""
+        old_id, new_id = str(old_id), str(new_id)
+        if old_id == new_id:
+            return False
+        with self._lock:
+            row = self.conn.execute('SELECT * FROM albums WHERE id=?', (old_id,)).fetchone()
+            if not row or self.conn.execute('SELECT 1 FROM albums WHERE id=?', (new_id,)).fetchone():
+                return False
+            if self.conn.execute('SELECT 1 FROM episodes WHERE album_id=?', (new_id,)).fetchone():
+                return False
+            self.conn.execute('''
+              INSERT INTO albums(id,category,title,episode_count,ended,directory,last_checked_at,last_changed_at)
+              VALUES(?,?,?,?,?,?,?,?)
+            ''', (new_id, row['category'], row['title'], row['episode_count'], row['ended'],
+                  row['directory'], row['last_checked_at'], row['last_changed_at']))
+            self.conn.execute('UPDATE episodes SET album_id=? WHERE album_id=?', (new_id, old_id))
+            self.conn.execute('DELETE FROM albums WHERE id=?', (old_id,))
+            self.conn.commit()
+            return True
+
+    def album_is_complete(self, album_id, episode_count: int) -> bool:
         with self._lock:
             rows = self.conn.execute(
                 'SELECT episode,path,status FROM episodes WHERE album_id=?',
-                (album_id,)).fetchall()
+                (str(album_id),)).fetchall()
             done = {row['episode']: row['path'] for row in rows if row['status'] == 'done'}
             if episode_count < 1 or len(done) < episode_count:
                 return False
@@ -156,7 +223,8 @@ class StateDB:
         with self._lock:
             return [dict(row) for row in self.conn.execute(query, params)]
 
-    def album_with_episodes(self, album_id: int) -> dict | None:
+    def album_with_episodes(self, album_id) -> dict | None:
+        album_id = str(album_id)
         with self._lock:
             album = self.album_row(album_id)
             if not album:
@@ -206,7 +274,7 @@ class StateDB:
                 'categories': categories,
             }
 
-    def episode_stats(self, album_id: int) -> dict:
+    def episode_stats(self, album_id) -> dict:
         """Per-album counters plus the most recent episode activity."""
         with self._lock:
             row = self.conn.execute('''
@@ -216,7 +284,7 @@ class StateDB:
                   MAX(CASE WHEN status='done' THEN updated_at END) AS last_done_at,
                   COALESCE(SUM(CASE WHEN status='done' THEN size_bytes ELSE 0 END), 0) AS bytes
                 FROM episodes WHERE album_id=?
-            ''', (album_id,)).fetchone()
+            ''', (str(album_id),)).fetchone()
             return {
                 'done': row['done'] or 0,
                 'failed': row['failed'] or 0,
@@ -224,12 +292,12 @@ class StateDB:
                 'downloaded_bytes': row['bytes'] or 0,
             }
 
-    def reset_failed(self, album_id: int | None = None) -> int:
+    def reset_failed(self, album_id=None) -> int:
         with self._lock:
             if album_id is not None:
                 cur = self.conn.execute(
                     "DELETE FROM episodes WHERE album_id=? AND status='failed'",
-                    (album_id,))
+                    (str(album_id),))
             else:
                 cur = self.conn.execute(
                     "DELETE FROM episodes WHERE status='failed'")

@@ -1,34 +1,52 @@
+"""新站（huangguo.com）客户端。
+
+2026-12 站点整体换成了 Next.js 前台 + JSON 接口，和旧站（huangguoai.com，
+表单页 + 数字 ID + 加密播放通道）完全是两套东西。要点：
+
+- 接口域在单独的 CloudFront 主机上（``site.api_base``，默认见
+  ``DEFAULT_API_BASE``），路径前缀 ``/api/app/officialWebsite``。
+- 接口响应里的 ``data`` 是 base64 密文（``hash: true``），按前端 JS 的同一
+  套方案解密：静态串 + 12 字节盐 → 分层 SHA-256 派生 AES-256 的 key/iv →
+  AES-CBC/PKCS7。
+- 分类就是标签：``/tags/<slug>`` → ``GET /tag/<slug>`` 拿 id →
+  ``GET /video/list?type=4&id=<tagId>&pageNumber=N&pageSize=20``。
+- 详情：``GET /video/<slug 或 24 位 id>``，里面的 ``episodes`` 只列出官网
+  已开放的剧集（其余标了要 App 才能看）。
+- 播放清单：``{api_base}/officialWebsite/video/<videoId>/m3u8/<episode.url>``，
+  内容为 AES-128 HLS，``#EXT-X-KEY`` 指向 api_base 下的
+  ``/api/app/vid/sec``（无需登录）；分片在独立 CDN 上、带 md 签名参数。
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
+import base64
+import hashlib
 import json
 import logging
 import random
+import re
 import time
 
-from . import edge
 from .browser import BrowserSession
 
+try:  # 解密接口密文必需；缺失时给出明确报错
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+except Exception:  # pragma: no cover
+    Cipher = None
 
 LOG = logging.getLogger(__name__)
 
+DEFAULT_API_BASE = 'https://dqsibjrdsxx5r.cloudfront.net'
+DEFAULT_IMAGE_BASE = 'https://zzzznnn.lkkwip.cn'
+_API_PREFIX = '/api/app/officialWebsite'
+_DECRYPT_KEY = b'65dc07d1b7915c6b2937432b091837a7'
 
-def _status_of(error: Exception) -> int | None:
-    """取出异常里携带的 HTTP 状态码（curl_cffi 走 status，urllib 走 code）。"""
-    status = getattr(error, 'status', None) or getattr(error, 'code', None)
-    return int(status) if isinstance(status, int) else None
-
-
-def _missing_path(error: Exception) -> bool:
-    """404/410 这类“站点说没这个地址”的错误。
-
-    403/429 走 BlockedError（没有 status），仍然值得换域名换会话；而这几个
-    状态码在每个备用域名上都会一模一样，换域名只是白白等掉十几个请求间隔。
-    """
-    status = _status_of(error)
-    return status is not None and 400 <= status < 500
+_KNOWN_CATEGORY_HINT = (
+    '新站分类地址形如 /tags/<slug>，例如 /tags/aimanjud（AI漫剧）、'
+    '/tags/hgdj（黄果短剧）、/tags/huangguo（黄果原创）、/tags/guoguonvshen（果果女神）'
+)
 
 
 @dataclass
@@ -39,13 +57,38 @@ class PlaySource:
     headers: dict = field(default_factory=dict)
     hevc: str = ''
     expires_at: int = 0
-    source: str = 'edge'          # edge / legacy，便于日志区分走了哪条路
+    source: str = 'newsite'
 
     def __bool__(self) -> bool:
         return bool(self.url)
 
 
+def decrypt_payload(value: str):
+    """解开接口返回的 data 密文（与站点前端实现一致）。"""
+    if Cipher is None:
+        raise RuntimeError('缺少 cryptography，无法解密新站接口（需要 cryptography>=42）')
+    raw = base64.b64decode(str(value).strip())
+    material = _DECRYPT_KEY + raw[:12]
+    half = len(material) >> 1
+    tag = hashlib.sha256(material).digest()[8:24]
+    left = tag + material[:half]
+    right = material[half:] + tag
+    a = hashlib.sha256(left).digest()
+    b = hashlib.sha256(right).digest()
+    key = a[:8] + b[8:24] + a[24:]
+    iv = b[:4] + a[12:20] + b[28:]
+    decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    plain = decryptor.update(raw[12:]) + decryptor.finalize()
+    pad = plain[-1] if plain else 0
+    if 1 <= pad <= 16:
+        plain = plain[:-pad]
+    return json.loads(plain.decode('utf-8'))
+
+
 class HuangguoClient:
+    PAGE_SIZE = 20
+    MAX_PAGES = 100
+
     def __init__(
         self,
         base_url: str,
@@ -55,24 +98,28 @@ class HuangguoClient:
         browser: BrowserSession | None = None,
         browser_profile: str = 'chrome',
         browser_proxy: str | None = None,
+        api_base: str = '',
+        image_base: str = '',
     ):
         urls = [base_url, *(backup_urls or [])]
         self.base_urls = list(dict.fromkeys(url.rstrip('/') for url in urls if url))
         if not self.base_urls:
             raise ValueError('at least one site base URL is required')
         self.base_url = self.base_urls[0]
+        self.api_base = (api_base or DEFAULT_API_BASE).rstrip('/')
+        self.image_base = (image_base or DEFAULT_IMAGE_BASE).rstrip('/')
         self.request_interval = request_interval
         self.timeout = timeout
-        self.last_request = 0.0
-        # 整站共用一个浏览器会话：Cookie 在站点接口和 CDN 分片之间延续，
-        # 这才是真实浏览器“先看页面再播视频”的链路。
+        # 整站共用一个浏览器会话：Cookie、连接池在接口与分片之间延续。
         self.session = browser or BrowserSession(
             profile=browser_profile,
             timeout=timeout,
             request_interval=min(request_interval, 0.4),
             proxy=browser_proxy,
         )
-        self._backup_requests = 0
+        self._last_request = 0.0
+        self._details: dict[str, dict] = {}
+        self._tags: dict[str, dict] = {}
 
     @property
     def user_agent(self) -> str:
@@ -82,191 +129,141 @@ class HuangguoClient:
         self.session.close()
 
     def _throttle(self) -> None:
-        wait = self.request_interval - (time.monotonic() - self.last_request)
+        wait = self.request_interval - (time.monotonic() - self._last_request)
         if wait > 0:
             time.sleep(wait + random.uniform(0, min(0.25, self.request_interval / 4)))
+        self._last_request = time.monotonic()
 
-    def _candidates(self, is_absolute: bool) -> list[str | None]:
-        if is_absolute:
-            return [None]
-        candidates = [self.base_url, *[url for url in self.base_urls if url != self.base_url]]
-        if self.base_url != self.base_urls[0]:
-            # After a failover, probe the primary host now and then so a
-            # transient outage does not pin us to a backup forever.
-            self._backup_requests += 1
-            if self._backup_requests >= 20:
-                self._backup_requests = 0
-                candidates = [self.base_urls[0], self.base_url, *[url for url in self.base_urls if url not in (self.base_urls[0], self.base_url)]]
-        return candidates
+    # ------------------------------------------------------------- JSON 接口
 
-    def _request(self, method: str, path: str, *, data: bytes | None = None,
-                 headers: dict | None = None, referer: str | None = None,
-                 kind: str = 'api') -> bytes:
+    def _api(self, path: str, params: dict | None = None):
         self._throttle()
-        is_absolute = path.startswith('http')
-        candidates = self._candidates(is_absolute)
-        last_error: Exception | None = None
+        url = self.api_base + _API_PREFIX + path
+        if params:
+            url += '?' + urlencode({k: v for k, v in params.items() if v is not None})
+        raw = self.session.fetch(url, referer=self.base_url + '/', kind='api', timeout=self.timeout)
         try:
-            for index, candidate in enumerate(candidates):
-                url = path if is_absolute else candidate + path
-                if referer:
-                    ref = referer
-                elif is_absolute:
-                    ref = self.base_url + '/'
-                else:
-                    ref = candidate + '/'
-                # 新域名先像人一样打开一次首页，把 Cookie（cf_clearance 等）拿全。
-                self.session.warm_up(ref if is_absolute else candidate)
-                try:
-                    body = self.session.fetch(
-                        url, referer=ref, kind=kind, headers=headers,
-                        data=data, method=method, timeout=self.timeout)
-                    if candidate and candidate != self.base_url:
-                        LOG.warning('site base URL switched to: %s', candidate)
-                        self.base_url = candidate
-                        self._backup_requests = 0
-                    return body
-                except (HTTPError, URLError, TimeoutError, ConnectionError, OSError, RuntimeError) as error:
-                    last_error = error
-                    if is_absolute or index == len(candidates) - 1:
-                        raise
-                    if _missing_path(error):
-                        # 地址本身不存在：备用域名会给出同样的 404，没必要逐个试。
-                        raise RuntimeError(
-                            f'{error}（备用域名同样会返回 {_status_of(error)}，'
-                            '常见原因是 site.categories[].path 写错，例如多带了页码）'
-                        ) from error
-                    LOG.warning('site request failed via %s; trying backup: %s', candidate, error)
-            raise last_error or RuntimeError('site request failed')
-        finally:
-            self.last_request = time.monotonic()
-
-    def get_text(self, path: str) -> str:
-        return self._request('GET', path, kind='document').decode('utf-8', errors='replace')
-
-    def get_bytes(self, url: str, referer: str | None = None,
-                  kind: str = 'image') -> bytes:
-        return self._request('GET', url, referer=referer, kind=kind)
-
-    def page_referer(self, album_id: int) -> str:
-        """播放页地址：分片请求的 Referer 用它才符合真实播放行为。"""
-        return f'{self.base_url}/video/{int(album_id)}/'
-
-    def play_url(self, album_id: int, episode: int) -> str:
-        return self.play(album_id, episode).url
-
-    # ------------------------------------------------------------ 播放地址
-
-    def _edge_channel(self) -> 'edge.EdgeChannel':
-        """加密会话与 base_url 绑定，切域名后必须重开。"""
-        channel = getattr(self, '_edge', None)
-        if channel is None or channel.base_url != self.base_url:
-            channel = edge.EdgeChannel(self.session, self.base_url, timeout=self.timeout)
-            self._edge = channel
-        return channel
-
-    @staticmethod
-    def _cdn_headers(cdn: dict | None) -> dict:
-        """清单与分片要带 CDN 鉴权头，值由播放接口下发。"""
-        cdn = cdn or {}
-        headers = {}
-        key, value = cdn.get('authKey'), cdn.get('authValue')
-        if key and value:
-            headers[str(key)] = str(value)
-        if cdn.get('app'):
-            headers['x-cdn-app'] = str(cdn['app'])
-        return headers
-
-    def _play_via_edge(self, album_id: int, episode: int) -> PlaySource | None:
-        """加密通道：POST /api/videos/:id/episodes/:ep/playback。
-
-        未加密的 GET /api/videos/:id/play 现在只回空壳（status=1 但字段全空），
-        真正可用的地址只在这个接口里。
-        """
-        if not edge.available():
-            if not getattr(self, '_edge_warned', False):
-                self._edge_warned = True
-                LOG.warning(
-                    '缺少 cryptography，无法使用加密播放通道：'
-                    '旧接口只会返回空壳地址。请确认镜像内已安装 cryptography>=42')
-            return None
-        status, _headers, payload = self._edge_channel().call(
-            'playback', 'POST',
-            f'/api/videos/{int(album_id)}/episodes/{int(episode)}/playback',
-            referer=self.page_referer(album_id), body=b'{}',
-            content_type='application/json')
-        if status != 200:
-            raise RuntimeError(f'playback endpoint HTTP {status}')
-        body = json.loads(payload)
-        if body.get('status') != 1:
-            raise RuntimeError(body.get('msg') or 'playback endpoint failed')
-        data = body.get('data') or {}
-        streams = data.get('streams') or {}
-        url = (streams.get('main') or '').strip()
-        if not url:
-            raise RuntimeError('empty video_url')
-        return PlaySource(
-            url=url,
-            headers=self._cdn_headers(data.get('cdn')),
-            hevc=(streams.get('hevc') or '').strip(),
-            expires_at=int(data.get('timestamp') or 0),
-            source='edge',
-        )
-
-    def _play_via_legacy(self, album_id: int, episode: int) -> PlaySource:
-        """站点回滚到旧接口时的兜底路径。"""
-        raw = self._request(
-            'GET', f'/api/videos/{int(album_id)}/play?' + urlencode({'ep': int(episode)}),
-            referer=self.page_referer(album_id), kind='api')
-        payload = json.loads(raw)
-        if payload.get('status') != 1:
-            raise RuntimeError(payload.get('msg') or 'play endpoint failed')
-        data = payload.get('data') or {}
-        url = (data.get('video_url') or '').strip()
-        if not url:
-            raise RuntimeError('empty video_url')
-        return PlaySource(url=url, headers={}, source='legacy')
-
-    def play(self, album_id: int, episode: int) -> PlaySource:
-        """取播放地址：优先加密通道，失败再退回旧接口。"""
-        edge_error: Exception | None = None
-        try:
-            source = self._play_via_edge(album_id, episode)
+            payload = json.loads(raw.decode('utf-8'))
         except Exception as exc:
-            edge_error = exc
-            LOG.debug('album=%s ep=%s 加密通道取播放地址失败: %s',
-                      album_id, episode, exc)
-        else:
-            if source:            # 通道不可用时会返回 None，交给下面的回退
-                self._note_channel(source)
-                return source
-            edge_error = '加密通道未启用'
-        try:
-            source = self._play_via_legacy(album_id, episode)
-            LOG.debug('album=%s ep=%s 已回退旧接口', album_id, episode)
-            self._note_channel(source)
-            return source
-        except Exception as exc:
-            # 两边都失败时把原因都带上，否则只看到 "empty video_url" 没法定位
-            raise RuntimeError(f'{exc}（加密通道: {edge_error}）') from None
+            raise RuntimeError(f'新站接口返回非 JSON（{path}）: {exc}') from None
+        if not isinstance(payload, dict):
+            raise RuntimeError(f'新站接口返回格式异常（{path}）')
+        code = payload.get('code')
+        if code != 200:
+            msg = payload.get('msg') or payload.get('tip') or ''
+            raise RuntimeError(f'新站接口 {path} 返回 code={code} {msg}'.strip())
+        data = payload.get('data')
+        if payload.get('hash'):
+            try:
+                data = decrypt_payload(str(data))
+            except Exception as exc:
+                raise RuntimeError(f'新站接口密文解密失败（{path}）: {exc}') from None
+        return data
 
-    def _note_channel(self, source: PlaySource) -> None:
-        """首次拿到地址时说明走的哪条通道，之后不再重复。"""
-        if getattr(self, '_channel_noted', False):
-            return
-        self._channel_noted = True
-        if source.source == 'edge':
-            LOG.info('播放地址通道: edge 加密通道（POST /api/videos/:id/episodes/:ep/playback）')
-        else:
-            LOG.warning('播放地址通道: 旧明文接口 —— 说明加密通道没走通，'
-                        '这条接口随时可能只回空壳')
+    def tag(self, slug: str) -> dict:
+        slug = str(slug).strip('/')
+        if slug not in self._tags:
+            data = self._api('/tag/' + quote(slug, safe=''))
+            if not isinstance(data, dict) or not data.get('id'):
+                raise RuntimeError(f'未找到标签 {slug}')
+            self._tags[slug] = data
+        return self._tags[slug]
 
-    def cover_url(self, album_id: int) -> str:
-        body = json.dumps({'items': [{'type': 'video', 'id': int(album_id)}]}, ensure_ascii=False).encode()
-        raw = self._request('POST', '/api/media/covers', data=body,
-                            headers={'Content-Type': 'application/json'},
-                            referer=self.page_referer(album_id), kind='api')
-        payload = json.loads(raw)
-        if payload.get('status') != 1:
-            raise RuntimeError(payload.get('msg') or 'cover endpoint failed')
-        return (((payload.get('data') or {}).get('covers') or {}).get(f'video:{int(album_id)}') or '').strip()
+    def category_videos(self, path: str) -> list[dict]:
+        """按配置的分类地址翻完所有分页，返回视频条目（含 id / seoSlug / title）。"""
+        text = str(path or '').strip()
+        slug = text.strip('/')
+        match = re.match(r'^(?:tags?|category)/(.+)$', slug)
+        if match:
+            slug = match.group(1).strip('/')
+        slug = slug.split('?')[0].strip('/')
+        if not slug:
+            raise ValueError(f'分类 path 为空；{_KNOWN_CATEGORY_HINT}')
+        if re.fullmatch(r'[0-9a-fA-F]{20,}', slug):
+            tag_id = slug                     # 直接配 24 位标签 id 也允许
+        else:
+            try:
+                tag_id = str(self.tag(slug).get('id') or '')
+            except Exception as exc:
+                raise RuntimeError(f'未找到分类 {path}：{exc}；{_KNOWN_CATEGORY_HINT}') from None
+        videos: list[dict] = []
+        seen: set[str] = set()
+        page = 1
+        while page <= self.MAX_PAGES:
+            data = self._api('/video/list', {
+                'type': 4, 'id': tag_id, 'pageNumber': page, 'pageSize': self.PAGE_SIZE,
+            })
+            batch = (data or {}).get('list') or []
+            fresh = [item for item in batch if str(item.get('id')) not in seen]
+            for item in fresh:
+                seen.add(str(item.get('id')))
+                videos.append(item)
+            if not data or not data.get('hasNext') or not batch or not fresh:
+                break
+            page += 1
+        else:
+            LOG.warning('category=%s hit the %d-page cap, results may be incomplete',
+                        path, self.MAX_PAGES)
+        return videos
+
+    def video_detail(self, key) -> dict:
+        key = str(key).strip()
+        if key in self._details:
+            return self._details[key]
+        data = self._api('/video/' + quote(key, safe=''))
+        if not isinstance(data, dict) or not data.get('id'):
+            raise RuntimeError(f'视频 {key} 详情为空')
+        self._details[key] = data
+        self._details[str(data['id'])] = data
+        if data.get('seoSlug'):
+            self._details.setdefault(str(data['seoSlug']), data)
+        return data
+
+    # ---------------------------------------------------------------- 地址组装
+
+    def page_referer(self, album_id) -> str:
+        detail = self._details.get(str(album_id)) or {}
+        slug = str(detail.get('seoSlug') or '').strip() or str(album_id)
+        return f'{self.base_url}/videos/{slug}'
+
+    def image_url(self, value: str) -> str:
+        text = str(value or '').strip()
+        if not text:
+            return ''
+        if text.startswith('http://') or text.startswith('https://'):
+            return text
+        return f'{self.image_base}/{text.lstrip("/")}'
+
+    def cover_url(self, album_id) -> str:
+        detail = self._details.get(str(album_id))
+        if detail is None:
+            detail = self.video_detail(str(album_id))
+        return self.image_url(detail.get('cover') or detail.get('horizontalCover') or '')
+
+    def m3u8_url(self, video_id: str, episode_url: str) -> str:
+        tail = str(episode_url or '').lstrip('/')
+        return (f'{self.api_base}/officialWebsite/video/'
+                f'{quote(str(video_id), safe="")}/m3u8/{tail}')
+
+    def play(self, album_id, episode: int) -> PlaySource:
+        detail = self._details.get(str(album_id)) or self.video_detail(str(album_id))
+        episodes: dict[int, dict] = {}
+        for item in detail.get('episodes') or []:
+            try:
+                number = int(item.get('episode') or 0)
+            except (TypeError, ValueError):
+                number = 0
+            url = str(item.get('url') or '').strip()
+            if number >= 1 and url:
+                episodes[number] = item
+        item = episodes.get(int(episode))
+        if not item:
+            raise RuntimeError(
+                f'album={album_id} 第 {episode} 集不在官网开放列表里（其余剧集需要 App）')
+        return PlaySource(url=self.m3u8_url(str(detail['id']), str(item['url'])), source='newsite')
+
+    def get_bytes(self, url: str, referer: str | None = None, kind: str = 'image') -> bytes:
+        self._throttle()
+        if str(url).startswith('/'):
+            url = self.api_base + url
+        return self.session.fetch(url, referer=referer, kind=kind, timeout=self.timeout)

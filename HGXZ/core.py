@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html import unescape
 from io import BytesIO
 from pathlib import Path
@@ -8,7 +8,13 @@ from xml.etree.ElementTree import Element, SubElement, ElementTree, indent
 import json
 import re
 
-ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[huangguo-(\d+)\]$')
+# 旧站是数字 ID，新站（huangguo.com）是 24 位十六进制 ID，目录后缀两种都认。
+ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[huangguo-([0-9A-Za-z]+)\]$')
+
+# 新站标题尾部常带 SEO 尾巴（「黄果短剧免费在线观看」「黄果短剧线上看」……），
+# 放进目录名/文件名之前先清掉。
+_SEO_TAIL_RE = re.compile(
+    r'\s*(?:[-|｜–—]\s*)?(?:黄果短剧\s*)?(?:免费)?(?:在线观看|在线看|线上看|高清在线观看)\s*$')
 
 # 分类名里的分隔符/空白在站点不同页面上写法不一，比较前统一去掉。
 _CATEGORY_SEPARATORS = re.compile(r'[\s\u3000\-_·・/、|]+')
@@ -41,7 +47,7 @@ def category_label_matches(detail: str, configured: str) -> bool:
 
 @dataclass
 class Album:
-    id: int
+    id: int | str
     category: str
     title: str
     plot: str
@@ -50,14 +56,75 @@ class Album:
     episode_count: int
     ended: bool
     cover_url: str
+    # 新站官网开放的集号（其余集需要 App）；为空时按 1..episode_count 处理
+    available_episodes: list[int] = field(default_factory=list)
 
 
 @dataclass
 class Episode:
-    album_id: int
+    album_id: int | str
     number: int
     title: str
     plot: str
+
+
+def clean_title(value: str) -> str:
+    """去掉标题尾部的 SEO 尾巴，返回适合做目录/文件名的标题。"""
+    text = re.sub(r'\s+', ' ', str(value or '')).strip()
+    while True:
+        trimmed = _SEO_TAIL_RE.sub('', text).strip()
+        if not trimmed or trimmed == text:
+            break
+        text = trimmed
+    return text
+
+
+def title_key(value: str) -> str:
+    """用于新旧站点标题比对的归一化串：去 SEO 尾、去空白标点、转小写。"""
+    text = clean_title(value).lower()
+    return re.sub(r'[\s\u3000\-_·・:：,，.。!！?？/\\|、()（）\[\]【】]+', '', text)
+
+
+def album_from_detail(detail: dict, category: str) -> Album:
+    """新站视频详情 JSON → Album。"""
+    vid = str(detail.get('id') or '').strip()
+    title = clean_title(detail.get('title') or '') or f'huangguo-{vid}'
+    plot = str(detail.get('description') or detail.get('seoDescription') or '').strip()
+    tags: list[str] = []
+    for tag in detail.get('tags') or []:
+        name = tag.get('name') if isinstance(tag, dict) else str(tag)
+        name = str(name or '').strip()
+        if name and name not in tags:
+            tags.append(name)
+    episodes = detail.get('episodes') or []
+    numbers: set[int] = set()
+    for item in episodes:
+        if not isinstance(item, dict) or not str(item.get('url') or '').strip():
+            continue
+        try:
+            number = int(item.get('episode') or 0)
+        except (TypeError, ValueError):
+            number = 0
+        if number >= 1:
+            numbers.add(number)
+    available = sorted(numbers)
+    # 新站只开放官网能看的集（通常第 1 集），其余集要 App。episode_count 按
+    # 实际可下载的开放集算，避免对未开放集反复尝试、每轮都记失败。
+    episode_count = len(available) or 1
+    status = str(detail.get('status') or '').strip().lower()
+    # 完结状态就按“这一批开放集已下完”标记，之后按 recheck_days 周期复查；
+    # 连载中即使当前集都下完也要每天看有没有新集。
+    completed = status in ('completed', 'complete', 'finished', 'ended')
+    ended = completed and bool(available)
+    year = 0
+    for key in ('publishedAt', 'createdAt', 'updateAt'):
+        match = re.match(r'(20\d{2})', str(detail.get(key) or ''))
+        if match:
+            year = int(match.group(1))
+            break
+    cover = str(detail.get('cover') or detail.get('horizontalCover') or '').strip()
+    return Album(vid, category, title, plot, year, tags, episode_count, ended, cover,
+                 available)
 
 
 def sanitize_filename(value: str) -> str:

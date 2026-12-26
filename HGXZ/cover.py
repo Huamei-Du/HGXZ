@@ -9,6 +9,9 @@ import tempfile
 _MEDIA_KEY = bytes(int(x) for x in "102_53_100_57_54_53_100_102_55_53_51_51_54_50_55_48".split('_'))
 _MEDIA_IV = bytes(int(x) for x in "57_55_98_54_48_51_57_52_97_98_99_50_102_98_101_49".split('_'))
 
+# 新站封面图前 100 字节的 XOR 掩码（站点 JS 里的 imgKey）
+_NEW_COVER_KEY = b'2019ysapp7527'
+
 
 def _strip_no_padding_fill(data: bytes) -> bytes:
     # The site's CryptoJS NoPadding payloads are block-aligned with repeated
@@ -62,13 +65,25 @@ def write_decrypted_cover(ciphertext: bytes, destination: Path) -> str:
     return image_kind(plain)
 
 
+def strip_new_cover_mask(data: bytes) -> bytes:
+    """新站封面：只把前 100 字节与固定串做 XOR（站点 JS 模块 86681 的 dM），
+    其余原样就是图片本体。"""
+    key = _NEW_COVER_KEY
+    buf = bytearray(data)
+    for index in range(min(100, len(buf))):
+        buf[index] ^= key[index % len(key)]
+    return bytes(buf)
+
+
 def write_cover(data: bytes, destination: Path) -> str:
-    # Cover sources differ: the /api/media/covers payload is AES encrypted,
-    # while the og:image fallback is usually a plain image.
+    # Cover sources differ: the old /api/media/covers payload is AES encrypted,
+    # og:image is usually a plain image, and the new site only XOR-masks the
+    # first 100 bytes.
     if image_kind(data):
         plain = data
     else:
-        plain = decrypt_cover(data)
+        unmasked = strip_new_cover_mask(data)
+        plain = unmasked if image_kind(unmasked) else decrypt_cover(data)
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_suffix(destination.suffix + '.part')
     partial.write_bytes(plain)

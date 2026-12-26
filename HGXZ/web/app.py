@@ -90,7 +90,7 @@ def create_app() -> FastAPI:
         return _state_db.all_albums(category=category, status=status, search=search)
 
     @app.get('/api/albums/{album_id}')
-    async def album_detail(album_id: int):
+    async def album_detail(album_id: str):
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
         result = _state_db.album_with_episodes(album_id)
@@ -102,7 +102,7 @@ def create_app() -> FastAPI:
         return result
 
     @app.get('/api/albums/{album_id}/poster')
-    async def album_poster(album_id: int):
+    async def album_poster(album_id: str):
         """Serve the scraped poster so the library list can show real covers."""
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
@@ -138,7 +138,7 @@ def create_app() -> FastAPI:
         return True
 
     @app.post('/api/sync')
-    async def trigger_sync(album_id: int | None = None):
+    async def trigger_sync(album_id: str | None = None):
         if not _archiver_ref:
             return JSONResponse({'error': 'not ready'}, 503)
         archiver = _archiver_ref[0]
@@ -148,7 +148,7 @@ def create_app() -> FastAPI:
         return {'status': 'started', 'album_id': album_id}
 
     @app.post('/api/retry-failed')
-    async def retry_failed(album_id: int | None = None):
+    async def retry_failed(album_id: str | None = None):
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
         count = _state_db.reset_failed(album_id)

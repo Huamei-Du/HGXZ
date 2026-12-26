@@ -54,35 +54,39 @@ print(d['http_version'], d['tls']['ja4'])"
 
 ---
 
-## 播放接口加密通道（本修改版新增）
+## 新站接口说明（1.3.0 起）
 
-站点在 2026-11 前后给播放接口加了一层**加密通道**。表现很有迷惑性：旧接口
-`GET /api/videos/:id/play?ep=N` 仍然返回 **HTTP 200 + `status: 1`**，但 `data` 里
-的 `video_url`、`video_api`、`video_key`、`media_id` 全是空字符串。日志里就是：
+2026-12 站点整体换成新站 **`huangguo.com`**（Next.js 前台 + JSON 接口），旧站
+`huangguoai.com` 已下线/被 CloudFront 按地区拦截（大陆出口返回 403
+`Request blocked`）。旧版的分类页 HTML 解析和 `edge.py` 加密通道对 新站
+完全失效，1.3.0 已按新站重写：
 
-```
-album=12860 ep=1 permanent failure, skipping retries: empty video_url
-```
+| 环节 | 新站做法 |
+|------|----------|
+| 分类 | 分类就是标签，`site.categories[].path` 写成 `/tags/<slug>`（如 `/tags/aimanjud`），也接受直接写 slug 或 24 位标签 id |
+| 接口域 | 在单独的 CloudFront 主机上（`site.api_base`，默认 `https://dqsibjrdsxx5r.cloudfront.net`），前缀 `/api/app/officialWebsite` |
+| 列表 | `GET /tag/<slug>` 拿标签 id → `GET /video/list?type=4&id=<tagId>&pageNumber=N&pageSize=20`，按 `hasNext` 自动翻页 |
+| 详情 | `GET /video/<24位id 或 seoSlug>`，标题、简介、标签、集数、封面都在 JSON 里 |
+| 响应加密 | 接口 `data` 是 base64 密文（`hash: true`），按站点前端同一套方案解密：静态串 + 12 字节盐 → 分层 SHA-256 派生 AES-256 key/iv → AES-CBC/PKCS7（`HGXZ/site.py` 的 `decrypt_payload`） |
+| 播放 | `{api_base}/officialWebsite/video/<videoId>/m3u8/<episode.url>`，无需登录，也不带 Referer 也能取；清单是标准 AES-128 HLS，`#EXT-X-KEY` 指向 `api_base` 下的 `/api/app/vid/sec`，分片在独立 CDN 上，走原有的分片下载+解密链路 |
+| 封面 | `https://zzzznnn.lkkwip.cn/` + 详情里的 `cover` 相对路径（`site.image_base`） |
+| 作品 ID | **24 位十六进制字符串**（如 `6b26357f8fb0f23b1207a3ca`），不再是数字 |
 
-看起来像“视频不存在”，其实是请求没走加密通道，服务端只回了空壳。
+几个和新站相关的注意点：
 
-现在 `HGXZ/edge.py` 按站点前端 `edge-api-crypto.js` 复刻了这套协议：
-
-| 环节 | 做法 |
-|------|------|
-| 通道端点 | `POST /api/playback/request`（另有 user / public / dynamic 三个 scope） |
-| 握手 | ECDH P-256，`{"v":1,"type":"hello","client_pub":...}` → `kid`/`sid`/`server_pub`/`salt` |
-| 派生 | `HKDF-SHA256(salt, "dx150-edge-v1\n{scope}\n{site}\n{kid}\n{sid}\nreq")` → AES-256-GCM，响应方向用 `res` |
-| 封装 | `{"v":1,"type":"call","kid","sid","seq","ts","ciphertext"}`，IV 后 4 字节为 seq，AAD 绑定 info/方向/seq/ts |
-| 真正的播放接口 | `POST /api/videos/:id/episodes/:ep/playback`，body 为 `{}`，返回 `streams.main` / `streams.hevc` |
-| 拉流鉴权 | 响应里的 `cdn.authKey`/`authValue`（`x-cdn-auth`）与 `cdn.app`（`x-cdn-app`），请求 m3u8/分片时要带上 |
-
-取到地址后仍然走原有的分片下载链路，AES-128 加密流照常解密。加密通道失败时会
-自动回退旧的明文接口；两边都失败时错误信息会把两条路径的原因都列出来，不再是
-一句没有上下文的 `empty video_url`。
-
-依赖上多了 `cryptography`（有 manylinux wheel，`python:3.13-slim` 直接装，无需编译）。
-缺这个包时加密通道整体停用，行为回到“只会回空壳”的旧接口。
+- **官网只开放部分集数**：详情 `episodes` 数组里一般只有第 1 集（其余集要 App），
+  下载器只下官网开放的集，不会去试未开放集、也不会每轮记失败；`totalEpisode`
+  可能远大于实际能下的集数，属站点限制。
+- **标题去 SEO 尾巴**：新站标题带「黄果短剧免费在线观看」「线上看」之类后缀，
+  做目录/文件名前会自动清掉。
+- **旧媒体库自动复用**：首次用新 ID 同步时，会按净标题在媒体库里找旧站建的
+  `剧名 [huangguo-旧ID]` 目录，命中就接管并改挂到新 ID（状态库同步迁移），
+  不会在 Emby 里躺两份。状态库若还是旧的数字主键表，启动时会自动整表迁成
+  TEXT 主键，不用手动删库。
+- **地区限制**：新旧域名的前台都在 CloudFront 后面，大陆出口（包括走国内代理
+  节点）返回 403 `Request blocked`。需要在代理上选**海外节点**（韩国/日本/
+  新加坡/美国等），或在能直连海外的时间段跑。
+- 新站 `edge.py` 已不参与任何流程（旧站协议，保留文件仅作参考）。
 
 ---
 
@@ -154,9 +158,9 @@ curl -sSL https://raw.githubusercontent.com/Huamei-Du/HGXZ/main/config.example.j
 | **运行参数** | Post Arguments | `--daemon` | 常驻后台运行 |
 
 > 🌐 **关于网络代理配置（必读）：**
-> 国内网络环境下 `huangguoai.com` 受限，**必须通过代理访问**，点击界面下方的 **【显示更多设置...】（Show more settings...）**：
-> - `HTTP_PROXY` / `HTTPS_PROXY`：填入你的局域网 HTTP 代理地址（例如 `http://192.168.2.6:10086`，注意填真实局域网 IP，不可填 `127.0.0.1`）。
-> - `NO_PROXY`：保持默认的 `127.0.0.1,localhost`。**切勿**将 `huangguoai.com` 加入直连白名单，否则会导致主站超时报错。
+> 新站前台和接口都在 CloudFront 后面，**大陆出口会被拦截（403 Request blocked）**，必须通过**海外节点**代理访问，点击界面下方的 **【显示更多设置...】（Show more settings...）**：
+> - `HTTP_PROXY` / `HTTPS_PROXY`：填入你的局域网 HTTP 代理地址（例如 `http://192.168.2.6:10086`，注意填真实局域网 IP，不可填 `127.0.0.1`），并确认代理的出口节点是韩国/日本/新加坡/美国等海外地区。
+> - `NO_PROXY`：保持默认的 `127.0.0.1,localhost`。**切勿**将 `huangguo.com` 及 `dqsibjrdsxx5r.cloudfront.net` 加入直连白名单，否则会导致接口超时/403。
 
 5. 确认无误后，点击最下方的 **【应用】（Apply）** 按钮。Unraid 将自动拉取镜像并启动容器。
 
@@ -292,8 +296,8 @@ python -m HGXZ.cli --config /config/config.json --daemon
 # 单次同步
 python -m HGXZ.cli --config /config/config.json
 
-# 只同步指定专辑（忽略冷却期，强制重试）
-python -m HGXZ.cli --config /config/config.json --only-id 12345
+# 只同步指定专辑（忽略冷却期，强制重试；ID 为新站 24 位十六进制）
+python -m HGXZ.cli --config /config/config.json --only-id 6b26357f8fb0f23b1207a3ca
 
 # 只写元数据（NFO/封面），不下载视频
 python -m HGXZ.cli --config /config/config.json --metadata-only
@@ -323,24 +327,21 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 ```json
 {
   "site": {
-    "base_url": "https://huangguoai.com",
+    "base_url": "https://huangguo.com",
     "backup_urls": [
-      "https://l5f9m.rxzfszht.cc",
-      "https://blolhh.rxzfszht.cc",
-      "https://mxz58.rxzfszht.cc",
-      "https://owfv.rxzfszht.cc",
-      "https://zd43td.rxzfszht.cc",
-      "https://qp0h.rxzfszht.cc",
-      "https://olci.rxzfszht.cc",
-      "https://j5rs.rxzfszht.cc",
-      "https://lhsb.rxzfszht.cc"
+      "https://hgdhy27.com",
+      "https://d1ityo9pim54p2.cloudfront.net",
+      "https://d3cxi0p7hy5a88.cloudfront.net",
+      "https://d2lmn5najuzynh.cloudfront.net"
     ],
+    "api_base": "https://dqsibjrdsxx5r.cloudfront.net",
+    "image_base": "https://zzzznnn.lkkwip.cn",
     "request_interval": 2,
     "timeout": 30,
     "browser": { "profile": "chrome" },
     "categories": [
-      { "name": "AI成人短剧", "path": "/ai-duanju/", "library": "AI成人短剧" },
-      { "name": "AI成人漫剧", "path": "/ai-manju/", "library": "AI成人漫剧" }
+      { "name": "AI漫剧", "path": "/tags/aimanjud", "library": "AI漫剧" },
+      { "name": "黄果短剧", "path": "/tags/hgdj", "library": "黄果短剧" }
     ]
   },
   "download": {
@@ -358,14 +359,15 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 
 | 参数项 | 说明 | 默认推荐值 |
 |--------|------|------------|
-| `site.base_url` | 主站根域名 | `https://huangguoai.com` |
-| `site.backup_urls` | 备用域名列表，主站故障时自动切换（建议保留全部 9 个） | 见模板 |
+| `site.base_url` | 主站根域名（用于播放页 Referer） | `https://huangguo.com` |
+| `site.backup_urls` | 备用前台域名列表 | 见模板 |
+| `site.api_base` | 新站接口/清单/密钥所在的接口域 | `https://dqsibjrdsxx5r.cloudfront.net` |
+| `site.image_base` | 封面图片 CDN 前缀 | `https://zzzznnn.lkkwip.cn` |
 | `site.request_interval` | 请求间隔延迟（秒），防止被站点风控 | `2` |
 | `site.timeout` | 单次请求超时（秒） | `30` |
 | `site.browser.profile` | 伪装用的浏览器指纹：`chrome` / `chrome142` / `chrome136` / `chrome131`（与站点过不去时可换一个试试） | `chrome` |
 | `site.browser.proxy` | 可选，单独给抓取会话指定代理（如 `http://192.168.1.2:7890`）；留空则沿用 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量 | 空 |
-| `site.categories` | 抓取的短剧分类与对应生成的 Emby 媒体库目录名 | — |
-| `site.category_check` | 详情页分类标签与配置比对的方式：`compat`（默认，包含/缩写都算同一分类，如「短剧」≈「AI成人短剧」）、`off`（完全信任列表页分类，永不判冲突） | `compat` |
+| `site.categories` | 抓取的标签分类与对应生成的 Emby 媒体库目录名；`path` 写 `/tags/<slug>`（也接受 slug 或 24 位标签 id）。站内常见标签：`/tags/aimanjud`（AI漫剧）、`/tags/hgdj`（黄果短剧）、`/tags/huangguo`（黄果原创）、`/tags/guoguonvshen`（果果女神） | — |
 | `download.root` | 视频下载根目录（对应容器内 `/media`） | `/media` |
 | `download.retries` | 单集重试次数 | `3` |
 | `download.minimum_duration` | 视频最短有效时长（秒），过滤无效视频（建议 3 秒以兼容短花絮） | `3` |
@@ -399,7 +401,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 
 在 Emby 中将 `/mnt/user/QTZL/黄果` 添加为**节目（电视节目）**类型的媒体库即可直接识别展示。
 
-> 目录名使用 `[huangguo-专辑ID]` 后缀作为唯一标识。站点改标题时程序会沿用状态库中记录的目录，不会产生重复目录。
+> 目录名使用 `[huangguo-专辑ID]` 后缀作为唯一标识（旧站是数字 ID，新站是 24 位十六进制 ID，两种都认）。站点改标题时程序会沿用状态库中记录的目录；从旧站换到新站后首次同步时，也会按标题自动接管已有的旧目录并改挂到新 ID，不会产生重复目录。
 
 ---
 
@@ -407,18 +409,19 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 
 | 现象 | 原因与处理 |
 |------|-----------|
-| `empty video_url` / `视频不存在`，一集都下不了 | 站点播放接口已收进加密通道。确认镜像是新构建的（启动日志第一行版本号），且镜像里装了 `cryptography`。若加密通道和旧接口都失败，错误信息会写成 `xxx（加密通道: yyy）`，按后半句判断 |
-| 日志出现 `curl_cffi` 但取址仍失败 | 与本改造无关，属站点侧风控或接口变更。把日志里 `加密通道: ...` 那段发出来 |
+| 日志出现 `新站接口 ... 返回 code=...` | 新站接口返回业务错误（标签不存在、作品已下架等）。先确认配置里的分类 `path` 是有效的 `/tags/<slug>`；只有个别作品报错时通常是站点下架了该作品，重试无效 |
+| 日志出现 `新站接口返回非 JSON` / `非 JSON` | 接口域被拦（返回了 HTML 拦截页）或临时维护。看同一行前后是否有 403/5xx；403 按下一行“出口被 CloudFront 拦”处理，5xx 等一会再跑 |
 | 容器**退出码 137** | 137 = 128 + 9，进程被 SIGKILL。多数是「停止容器时 10 秒内没退出被强杀」，也可能是内存不足。先看日志最后一行：出现 `收到 SIGTERM，退出` 属正常停止；没有任何信号日志且发生在下载中，就要查内存（`docker stats HGXZ`）或降低同时下载的规模 |
 | 容器**退出码 2** | 命令行参数错了。多半是 `command` 那行写了 `command: --daemon   # 说明` 这种行尾注释，被当成多余参数。改成 `command: ["--daemon"]` |
 | 日志提示「配置文件不存在」 | `/config` 挂载的宿主机目录里还没有 `config.json`。把 `config.example.json` 复制过去改名即可 |
 | 启动日志没有 `HTTP 传输层` 一行 | `curl_cffi` 没装进镜像，TLS 指纹仍是 Python 的。需要重新 `docker pull`（依赖层变了，只重启容器不生效） |
 | 启动日志的 `出站代理` 和自己想的不一样 | 该行会说明代理来自 `config.json` 还是环境变量。若显示「直连」而你以为配了，检查变量名是否为 `HTTP_PROXY`/`HTTPS_PROXY`，以及是否写在了 compose 的 `environment` 里 |
 | 容器启动后立即退出并报 JSON 解析错误 | `config.json` 内容不合法或为空文件。检查文件是否为合法 JSON |
-| 日志出现 `SSL: WRONG_VERSION_NUMBER`，或**所有**地址都返回 `HTTP 404` | DNS 污染。确认 `HTTP_PROXY`/`HTTPS_PROXY` 已设置为局域网代理，且 `NO_PROXY` **不要**包含 `huangguoai.com` |
-| 分类页报「没有任何专辑链接」 | 站点把列表页改版了。报错里自带「页面结构」摘要：`bytes` 很大但 `SPA=n` 说明只是链接形状变了（本版已兼容 `/video/`、`/detail/`、`/v/<id>.html` 等常见写法，并会靠"卡片里有封面图"兜底）；`bytes` 很小且 `SPA=y` 说明整页交给前端渲染了，需要另接它的数据接口。摘要里若带「疑似新地址」就说明分类地址换了，核对后改 `site.categories[].path` |
-| 只有分类页 404（如 `.../ai-duanju/40/`），报错里带「site.categories[].path 写错」 | 分类路径写成了某一页的地址。`site.categories[].path` 只写到分类根（`/ai-duanju/`），页码由程序自己翻；带页码访问就是 404，且 12 个备用域名会给出同样的 404，所以现在遇到 4xx 会直接停下并指名道姓，不再挨个试域名 |
-| 日志出现 `HTTP 403 (forbidden)` | 1.2.1 起同一行会带 `server=…; body=…` 摘要：`body=Just a moment` / `cf-mitigated=challenge` 是 Cloudflare 挑战页（换出口 IP 或真实浏览器会话）；`server` 指向代理或 `body` 写明 rate limit 多为出口 IP 被拉黑，换代理节点即可。若所有备用域名同时 403，几乎都是出口被封而非指纹问题；也可先试换 `site.browser.profile`（如 `chrome136`）、调大 `site.request_interval` |
+| 日志出现 `SSL: WRONG_VERSION_NUMBER`，或**所有**地址都返回 `HTTP 404` | DNS 污染。确认 `HTTP_PROXY`/`HTTPS_PROXY` 已设置为局域网代理，且 `NO_PROXY` **不要**包含 `huangguo.com`、`dqsibjrdsxx5r.cloudfront.net` |
+| 分类报「没有返回任何作品」/「未找到分类」 | 新站分类是标签，`site.categories[].path` 要写 `/tags/<slug>`（如 `/tags/aimanjud`），旧的 `/ai-duanju/`、`/ai-manju/` 在新站已不存在。分类 slug 可在网站「分类/标签」页面的地址栏里看到，或直接填标签的 24 位 id |
+| 日志出现 `新站接口密文解密失败` / `缺少 cryptography` | 容器里没装 `cryptography`，重新 `docker pull` 新镜像即可（1.3.0 起依赖） |
+| 每部剧只下到 1 集 | 新站官网只开放前几集（通常第 1 集），其余集数需要 App，网页端拿不到播放清单；这是站点限制，不是程序漏下 |
+| 日志出现 `HTTP 403 (forbidden)` | 1.2.1 起同一行会带 `server=…; body=…` 摘要：`body=Request blocked` 且 `server=CloudFront` 说明出口地区/IP 被 CloudFront WAF 拦截（大陆出口很常见），把代理切换到韩国/日本/新加坡/美国等海外节点；`body=Just a moment` / `cf-mitigated=challenge` 是 Cloudflare 挑战页；`body` 写明 rate limit 多为出口 IP 被拉黑。若所有备用域名同时 403，几乎都是出口被封而非指纹问题；也可先试换 `site.browser.profile`（如 `chrome136`）、调大 `site.request_interval` |
 | 日志出现 `BlockedError` / `请求被拦` | 同上，说明 CDN 识别到了异常流量。连续出现时先确认出网 IP 是否被站点拉黑 |
 | 日志出现 `未安装 curl_cffi，退化为 urllib 传输层` | 容器/环境里缺 `curl_cffi`，只能挡请求头级检测。重装依赖：`pip install "curl_cffi>=0.7"` |
 | 某集一直失败 | 剧集可能已下架，失败会进入 24 小时冷却。可在 WebUI 点「重置失败」立即重试 |

@@ -11,7 +11,7 @@ from .site import HuangguoClient
 
 
 LOG = logging.getLogger('HGXZ')
-PATTERN = re.compile(r'\[huangguo-(\d+)\]$')
+PATTERN = re.compile(r'\[huangguo-([0-9A-Za-z]+)\]$')
 
 
 def rebuild(root: Path, client: HuangguoClient) -> dict:
@@ -26,7 +26,7 @@ def rebuild(root: Path, client: HuangguoClient) -> dict:
         if valid_cover(poster):
             result['valid'] += 1
             continue
-        album_id = int(match.group(1))
+        album_id = match.group(1)
         try:
             url = client.cover_url(album_id)
             if not url:
@@ -51,6 +51,8 @@ def main() -> int:
         float(site.get('request_interval', 2)),
         int(site.get('timeout', 30)),
         backup_urls=site.get('backup_urls', []),
+        api_base=str(site.get('api_base') or ''),
+        image_base=str(site.get('image_base') or ''),
     )
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     result = rebuild(Path(config['download']['root']), client)

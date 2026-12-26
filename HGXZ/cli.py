@@ -13,9 +13,8 @@ import threading
 import time
 import re
 
-from .core import (Episode, build_episode_filename, category_label_matches,
-                   diagnose_category_page, parse_category_panel,
-                   parse_detail_html, sanitize_filename, suggest_category_path,
+from .core import (ALBUM_DIR_RE, Episode, album_from_detail,
+                   build_episode_filename, sanitize_filename, title_key,
                    write_episode_nfo, write_tvshow_nfo)
 from .download import download_hls, probe_media, validate_media
 from .cover import valid_cover, write_cover
@@ -36,6 +35,8 @@ def make_client(site: dict) -> HuangguoClient:
         backup_urls=site.get('backup_urls', []),
         browser_profile=str(browser_cfg.get('profile', 'chrome')),
         browser_proxy=(str(browser_cfg['proxy']) if browser_cfg.get('proxy') else None),
+        api_base=str(site.get('api_base') or ''),
+        image_base=str(site.get('image_base') or ''),
     )
 
 
@@ -62,9 +63,9 @@ class Archiver:
         self.client.close()
         self.state.close()
 
-    def discover(self) -> list[tuple[int, dict]]:
-        seen: set[int] = set()
-        out: list[tuple[int, dict]] = []
+    def discover(self) -> list[tuple[str, dict]]:
+        seen: set[str] = set()
+        out: list[tuple[str, dict]] = []
         for category in self.config['site']['categories']:
             try:
                 category_ids = self._discover_category(category)
@@ -81,71 +82,82 @@ class Archiver:
                     out.append((album_id, category))
         return out
 
-    @staticmethod
-    def _page_candidates(base: str, page: int) -> list[str]:
-        """第 N 页的候选地址：站点改版时翻页形式经常跟着换。"""
-        if page == 1:
-            return [base]
-        clean = base.rstrip('/')
-        return [f'{clean}/{page}/', f'{clean}/?page={page}', f'{clean}/page/{page}/']
+    def _discover_category(self, category: dict) -> list[str]:
+        """翻完一个分类（新站是标签列表接口）的所有分页，返回视频 ID（保序）。"""
+        path = category.get('path') or category.get('slug') or ''
+        videos = self.client.category_videos(path)
+        ids: list[str] = []
+        seen: set[str] = set()
+        for item in videos:
+            vid = str(item.get('id') or '').strip()
+            if vid and vid not in seen:
+                seen.add(vid)
+                ids.append(vid)
+        if not ids:
+            raise RuntimeError(f'分类 {path} 没有返回任何作品（请确认标签 slug 是否正确）')
+        return ids
 
-    def _discover_category(self, category: dict) -> list[int]:
-        """翻完一个分类的所有分页，返回专辑 ID（去重、保序）。"""
-        base = category['path']
-        page = 1
-        category_ids: list[int] = []
-        known_total: int | None = None
-        last_html = ''
-        while page <= self.MAX_CATEGORY_PAGES:
-            ids: list[int] = []
-            for path in self._page_candidates(base, page):
-                try:
-                    html = self.client.get_text(path)
-                except Exception as error:
-                    if page == 1:
-                        raise
-                    LOG.warning('category=%s page=%d %s failed: %s',
-                                category['name'], page, path, error)
+    def _library_dirs(self, library: str) -> list[Path]:
+        primary = self.root / library
+        others: list[Path] = []
+        try:
+            others = [p for p in self.root.iterdir()
+                      if p.is_dir() and p.name != library and not p.name.startswith('.')]
+        except OSError:
+            pass
+        return [primary, *others]
+
+    def _adopt_existing_dir(self, album_id: str, title: str, library: str) -> Path | None:
+        """新站换了 ID 体系后，按干净标题找旧站建的目录并复用，避免重复下载。
+
+        只做保守匹配：归一化标题完全相同，或旧目录标题是当前标题的前缀
+        （旧标题通常不带「EPxx …」尾巴）；命中多个候选时放弃。
+        """
+        key = title_key(title)
+        if len(key) < 3:
+            return None
+        matches: list[tuple[Path, str, bool]] = []
+        for base in self._library_dirs(library):
+            if not base.is_dir():
+                continue
+            try:
+                entries = sorted(base.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_dir():
                     continue
-                last_html = html
-                page_ids, page_total = parse_category_panel(html)
-                if page_total is not None:
-                    known_total = page_total
-                if page_ids:
-                    ids = page_ids
-                    break
-            if not ids:
-                if page == 1:
-                    # 页面打得开但解析不到专辑：把结构摘要写进这一行，改版形态
-                    # （正常 HTML / 前端渲染空壳 / 换了链接形状）一眼可判。
-                    hint = suggest_category_path(last_html, category.get('name', ''), base)
-                    if not hint:
-                        try:
-                            hint = suggest_category_path(
-                                self.client.get_text('/'), category.get('name', ''), base)
-                        except Exception:
-                            hint = ''
-                    raise RuntimeError(
-                        f'分类页没有任何专辑链接（{base}），请确认 path 正确；'
-                        f'页面结构：{diagnose_category_page(last_html)}'
-                        + (f'；疑似新地址：{hint}（请核对后改配置）' if hint else ''))
-                # 后面几页没了就收工：站点最后一页常直接 404，已抓到的不该丢。
-                break
-            fresh = [i for i in ids if i not in category_ids]
-            category_ids.extend(fresh)
-            if not fresh:
-                # Last page reached, or the site ignored our page number
-                # and re-served the same content; stop either way.
-                break
-            if known_total is not None and len(category_ids) >= known_total:
-                break
-            page += 1
+                parsed = ALBUM_DIR_RE.match(entry.name)
+                if not parsed:
+                    continue
+                folder_key = title_key(parsed.group(1))
+                if not folder_key:
+                    continue
+                if folder_key == key:
+                    matches.append((entry, parsed.group(2), True))
+                elif len(folder_key) >= 5 and key.startswith(folder_key):
+                    matches.append((entry, parsed.group(2), False))
+        if not matches:
+            return None
+        exact = [m for m in matches if m[2]]
+        pool = exact or matches
+        # 多个候选无法判断归属时宁可不复用
+        distinct = {m[0] for m in pool}
+        if len(distinct) != 1:
+            LOG.debug('album=%s 匹配到多个旧目录，放弃自动复用: %s', album_id,
+                      [p.name for p in list(distinct)[:4]])
+            return None
+        entry, old_id, _ = pool[0]
+        if str(old_id) != str(album_id):
+            try:
+                self.state.rekey_album(str(old_id), str(album_id))
+            except Exception as exc:
+                LOG.debug('rekey album %s -> %s failed: %s', old_id, album_id, exc)
+            LOG.info('album=%s [%s] 复用已有目录: %s（原 ID %s）',
+                     album_id, title, entry.name, old_id)
         else:
-            LOG.warning('category=%s hit the %d-page cap, results may be incomplete',
-                        category['name'], self.MAX_CATEGORY_PAGES)
-        if not category_ids:
-            raise RuntimeError(f'分类页没有解析出任何专辑（{base}）')
-        return category_ids
+            LOG.debug('album=%s 复用已有目录: %s', album_id, entry.name)
+        return entry
 
     def _album_dir(self, album, category: dict) -> Path:
         library = sanitize_filename(category['library'])
@@ -163,9 +175,14 @@ class Archiver:
                     return stored_path
             except OSError:
                 pass
+        # 数据库里没记录时（首次同步/换库），按净标题找旧站留下的目录并接管，
+        # 免得同一部剧在媒体库里躺两份。
+        adopted = self._adopt_existing_dir(str(album.id), album.title, library)
+        if adopted is not None:
+            return adopted
         return self.root / library / f'{sanitize_filename(album.title)} [huangguo-{album.id}]'
 
-    def _complete_and_fresh(self, album_id: int) -> bool:
+    def _complete_and_fresh(self, album_id: str) -> bool:
         row = self.state.album_row(album_id)
         if row is None or not row['ended'] or row['episode_count'] < 1:
             return False
@@ -196,7 +213,7 @@ class Archiver:
                 LOG.warning('album=%s cover via %s failed: %s',
                             album.id, source, exc)
 
-    def _recorded_video_path(self, album_id: int, number: int) -> Path | None:
+    def _recorded_video_path(self, album_id: str, number: int) -> Path | None:
         """Path the episode was actually downloaded to, if it still exists."""
         row = self.state.episode_row(album_id, number)
         if not row or not row['path']:
@@ -221,32 +238,14 @@ class Archiver:
             return None
         return None
 
-    def sync_album(self, album_id: int, category: dict, *,
+    def sync_album(self, album_id: str, category: dict, *,
                    metadata_only: bool = False,
                    max_episodes: int | None = None,
                    force: bool = False) -> dict:
-        html = self.client.get_text(f'/video/{album_id}/')
-        album = parse_detail_html(album_id, category['name'], html)
-        cat_match = next((c for c in self.config['site']['categories'] if c['name'] == album.category), None)
-        if cat_match:
-            category = cat_match
-        elif album.category != category['name']:
-            if self.category_check == 'off' or category_label_matches(album.category, category['name']):
-                # 详情页只写了短标签（「短剧」对「AI成人短剧」），不是分类冲突：
-                # 以发现侧的分类为准归档，并把 album.category 归一成配置名，
-                # 免得状态库和 WebUI 里多出一个没人管的分类。
-                key = f"{category['name']}<-{album.category}"
-                if key not in self._category_notes:
-                    self._category_notes.add(key)
-                    LOG.info('分类标签归一: 详情页写作 %r，按 %r 归档（同类不再提示）',
-                             album.category, category['name'])
-                album = replace(album, category=category['name'])
-            else:
-                LOG.warning('skip album=%s expected=%s actual=%s',
-                            album.id, category['name'], album.category)
-                return {'album_id': album.id, 'skipped': True,
-                        'expected_category': category['name'],
-                        'actual_category': album.category}
+        detail = self.client.video_detail(str(album_id))
+        album = album_from_detail(detail, category['name'])
+        if album.cover_url:
+            album = replace(album, cover_url=self.client.image_url(album.cover_url))
         album_dir = self._album_dir(album, category)
         self.state.upsert_album(album.id, album.category, album.title,
                                 album.episode_count, album.ended,
@@ -257,13 +256,17 @@ class Archiver:
         poster = album_dir / 'poster.jpg'
         if not valid_cover(poster):
             self._sync_cover(album, poster)
-        limit = album.episode_count if max_episodes is None else min(album.episode_count, max_episodes)
+        # 只处理官网开放的集（新站每部通常只放开前几集，其余要 App）
+        numbers = list(album.available_episodes) or list(range(1, album.episode_count + 1))
+        if max_episodes is not None:
+            numbers = numbers[:max_episodes]
+        limit = len(numbers)
         done = 0
         failed_episodes: list[int] = []
-        pending = [n for n in range(1, limit + 1) if not self.state.episode_done(album.id, n)]
+        pending = [n for n in numbers if not self.state.episode_done(album.id, n)]
         if pending and not metadata_only:
             LOG.info('album=%s [%s] 开始同步: 待下载 %d/%d 集', album.id, album.title, len(pending), limit)
-        for number in range(1, limit + 1):
+        for number in numbers:
             video = season_dir / build_episode_filename(album.title, number)
             ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
             if metadata_only:
@@ -334,7 +337,7 @@ class Archiver:
                         'connection', 'reset', 'eof', 'broken pipe'))
                     is_permanent = (not transient) and any(k in err_msg for k in (
                         'empty video_url', 'play endpoint failed', 'not found', '404', '403',
-                        '不存在', '已下架', '下架', '加密通道未启用'
+                        '不存在', '已下架', '下架', '加密通道未启用', '不在官网开放列表'
                     ))
                     LOG.warning('album=%s ep=%s attempt=%s failed=%s',
                                 album.id, number, attempt, exc)
@@ -366,7 +369,14 @@ class Archiver:
              max_albums=None, max_episodes=None):
         force = bool(only_id)
         if only_id:
-            found = [(only_id, self.config['site']['categories'][0])]
+            # 单部同步时沿用状态库里原来的分类配置（决定归档媒体库），
+            # 没有记录才退回第一个分类。
+            row = self.state.album_row(str(only_id))
+            want = row['category'] if row else ''
+            category = next((c for c in self.config['site']['categories']
+                             if c['name'] == want), None) \
+                or self.config['site']['categories'][0]
+            found = [(str(only_id), category)]
         else:
             found = self.discover()
         if max_albums:
@@ -541,7 +551,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog='HGXZ', description='黄果下载')
     parser.add_argument('--config', default='/config/config.json')
     parser.add_argument('--metadata-only', action='store_true')
-    parser.add_argument('--only-id', type=int)
+    parser.add_argument('--only-id', type=str)
     parser.add_argument('--max-albums', type=int)
     parser.add_argument('--max-episodes', type=int)
     parser.add_argument('--rebuild-covers', action='store_true')

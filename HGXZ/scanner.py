@@ -45,7 +45,7 @@ def scan_existing(root: Path, state: StateDB,
                 continue
 
             title = match.group(1).strip()
-            album_id = int(match.group(2))
+            album_id = str(match.group(2))
             result['albums_found'] += 1
 
             # Scanning the filesystem knows nothing about whether a show is

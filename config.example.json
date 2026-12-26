@@ -1,33 +1,29 @@
 {
   "site": {
-    "base_url": "https://huangguoai.com",
+    "base_url": "https://huangguo.com",
     "backup_urls": [
-      "https://l5f9m.rxzfszht.cc",
-      "https://blolhh.rxzfszht.cc",
-      "https://mxz58.rxzfszht.cc",
-      "https://owfv.rxzfszht.cc",
-      "https://zd43td.rxzfszht.cc",
-      "https://qp0h.rxzfszht.cc",
-      "https://olci.rxzfszht.cc",
-      "https://j5rs.rxzfszht.cc",
-      "https://lhsb.rxzfszht.cc"
+      "https://hgdhy27.com",
+      "https://d1ityo9pim54p2.cloudfront.net",
+      "https://d3cxi0p7hy5a88.cloudfront.net",
+      "https://d2lmn5najuzynh.cloudfront.net"
     ],
+    "api_base": "https://dqsibjrdsxx5r.cloudfront.net",
+    "image_base": "https://zzzznnn.lkkwip.cn",
     "request_interval": 2,
     "timeout": 30,
-    "category_check": "compat",
     "browser": {
       "profile": "chrome"
     },
     "categories": [
       {
-        "name": "AI成人短剧",
-        "path": "/ai-duanju/",
-        "library": "AI成人短剧"
+        "name": "AI漫剧",
+        "path": "/tags/aimanjud",
+        "library": "AI漫剧"
       },
       {
-        "name": "AI成人漫剧",
-        "path": "/ai-manju/",
-        "library": "AI成人漫剧"
+        "name": "黄果短剧",
+        "path": "/tags/hgdj",
+        "library": "黄果短剧"
       }
     ]
   },
