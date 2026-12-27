@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import argparse
@@ -8,14 +8,15 @@ import json
 import logging
 import logging.handlers
 import os
+import shutil
 import signal
 import threading
 import time
 import re
 
-from .core import (ALBUM_DIR_RE, Episode, album_from_detail,
-                   build_episode_filename, sanitize_filename, title_key,
-                   write_episode_nfo, write_tvshow_nfo)
+from .core import (ALBUM_DIR_RE, Album, Episode, build_episode_filename,
+                   build_series_groups, parse_series, sanitize_filename,
+                   series_id, title_key, write_episode_nfo, write_tvshow_nfo)
 from .download import download_hls, probe_media, validate_media
 from .cover import valid_cover, write_cover
 from .site import HuangguoClient
@@ -54,10 +55,10 @@ class Archiver:
         self.recheck_days = float(config['download'].get('recheck_days', 7))
         self.failure_cooldown_hours = float(config['download'].get('failure_cooldown_hours', 24))
         self.episode_timeout = float(config['download'].get('episode_timeout', 1800))
-        # 分类校验严格度：compat=按包含/缩写判定（默认），off=完全信任发现侧分类
-        self.category_check = str(site.get('category_check') or 'compat').lower()
-        # 详情页分类标签与配置不一致时只提示一次，避免每部剧刷一行日志
-        self._category_notes: set[str] = set()
+        # 发现阶段按剧名归组的结果（album_id → 剧集条目），供同步阶段复用
+        self._groups: dict[str, dict] = {}
+        # 旧版单集目录 ID 形态（24 位十六进制视频 ID）
+        self._video_id_re = re.compile(r'^[0-9a-fA-F]{24}$')
 
     def close(self):
         self.client.close()
@@ -83,19 +84,45 @@ class Archiver:
         return out
 
     def _discover_category(self, category: dict) -> list[str]:
-        """翻完一个分类（新站是标签列表接口）的所有分页，返回视频 ID（保序）。"""
+        """拉完分类标签下的全部视频，按剧名归组，返回剧集（专辑）ID 列表。"""
         path = category.get('path') or category.get('slug') or ''
         videos = self.client.category_videos(path)
-        ids: list[str] = []
-        seen: set[str] = set()
-        for item in videos:
-            vid = str(item.get('id') or '').strip()
-            if vid and vid not in seen:
-                seen.add(vid)
-                ids.append(vid)
-        if not ids:
+        if not videos:
             raise RuntimeError(f'分类 {path} 没有返回任何作品（请确认标签 slug 是否正确）')
+        groups = build_series_groups(videos)
+        if not groups:
+            raise RuntimeError(f'分类 {path} 的视频条目无法归组（请检查接口返回格式）')
+        ids: list[str] = []
+        for group in groups:
+            ids.append(group['id'])
+            current = self._groups.get(group['id'])
+            if current is None or (current.get('category') or {}).get('name') == category.get('name'):
+                self._groups[group['id']] = {**group, 'category': category}
+        LOG.info('category=%s videos=%d series=%d', category.get('name'),
+                 len(videos), len(groups))
         return ids
+
+    def _group_for(self, album_id: str, category: dict) -> dict | None:
+        """取剧集分组；手动同步单部剧（WebUI/--only-id）时状态里没有，重新扫分类补。"""
+        gid = str(album_id)
+        if gid in self._groups:
+            return self._groups[gid]
+        categories = self.config['site']['categories']
+        ordered = [category] + [c for c in categories if c is not category]
+        for cat in ordered:
+            try:
+                videos = self.client.category_videos(cat.get('path') or cat.get('slug') or '')
+            except Exception as exc:
+                LOG.debug('reload category %s for album %s failed: %s',
+                          cat.get('name'), album_id, exc)
+                continue
+            for group in build_series_groups(videos):
+                current = self._groups.get(group['id'])
+                if current is None or (current.get('category') or {}).get('name') == cat.get('name'):
+                    self._groups[group['id']] = {**group, 'category': cat}
+            if gid in self._groups:
+                return self._groups[gid]
+        return None
 
     def _library_dirs(self, library: str) -> list[Path]:
         primary = self.root / library
@@ -197,21 +224,15 @@ class Archiver:
         return age.total_seconds() < self.recheck_days * 86400
 
     def _sync_cover(self, album, poster: Path) -> None:
-        # Two independent sources: the API returns an AES-encrypted image,
-        # the og:image fallback is usually plain. A failure in one must not
-        # prevent trying the other.
-        for source, url in (('api', None), ('og:image', album.cover_url)):
-            try:
-                if source == 'api':
-                    url = self.client.cover_url(album.id)
-                if not url:
-                    continue
-                write_cover(self.client.get_bytes(url, referer=self.client.page_referer(album.id)),
-                            poster)
-                return
-            except Exception as exc:
-                LOG.warning('album=%s cover via %s failed: %s',
-                            album.id, source, exc)
+        # 新站封面是带前 100 字节 XOR 掩码的图片，cover.py 会自动解；地址
+        # 直接来自列表/详情的 cover（已拼好图片 CDN）。
+        url = album.cover_url
+        if not url:
+            return
+        try:
+            write_cover(self.client.get_bytes(url), poster)
+        except Exception as exc:
+            LOG.warning('album=%s cover failed: %s', album.id, exc)
 
     def _recorded_video_path(self, album_id: str, number: int) -> Path | None:
         """Path the episode was actually downloaded to, if it still exists."""
@@ -238,14 +259,135 @@ class Archiver:
             return None
         return None
 
+    @staticmethod
+    def _single_video_file(folder: Path) -> Path | None:
+        candidates: list[Path] = []
+        for search in (folder / 'Season 01', folder):
+            if not search.is_dir():
+                continue
+            try:
+                candidates = [p for p in sorted(search.iterdir())
+                              if p.is_file() and p.suffix.lower() in ('.mp4', '.mkv', '.ts')]
+            except OSError:
+                continue
+            if candidates:
+                break
+        return candidates[0] if len(candidates) == 1 else None
+
+    @staticmethod
+    def _cleanup_legacy_album_dir(folder: Path) -> None:
+        """清掉旧版单集目录里我们生成的元数据壳；有未知文件时留着不删。"""
+        season = folder / 'Season 01'
+        try:
+            if season.is_dir():
+                for child in list(season.iterdir()):
+                    if child.is_file() and child.suffix.lower() in ('.nfo', '.jpg', '.part'):
+                        child.unlink(missing_ok=True)
+                try:
+                    season.rmdir()
+                except OSError:
+                    pass
+            for name in ('tvshow.nfo', 'poster.jpg'):
+                target = folder / name
+                if target.is_file():
+                    target.unlink(missing_ok=True)
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def _claim_legacy_episode(self, album, number: int, library: str,
+                              season_dir: Path) -> Path | None:
+        """1.3.0 曾把新站每条视频当一张专辑，建了「整条标题 [huangguo-视频ID]」
+        的单集目录。升级到按剧名归组后，把其中匹配本次剧名+集号的视频文件
+        移进新剧集目录（省得重下），并清掉旧壳与旧状态行。"""
+        target = season_dir / build_episode_filename(album.title, number)
+        if target.exists():
+            return None
+        for base in self._library_dirs(library):
+            if not base.is_dir():
+                continue
+            try:
+                entries = sorted(base.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                match = ALBUM_DIR_RE.match(entry.name)
+                if not match or not self._video_id_re.match(match.group(2)):
+                    continue
+                folder_series, folder_ep = parse_series(match.group(1).strip())
+                if folder_ep != number or not folder_series:
+                    continue
+                if series_id(folder_series) != str(album.id):
+                    continue
+                source = self._single_video_file(entry)
+                if source is None:
+                    continue
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(source), str(target))
+                except OSError as exc:
+                    LOG.warning('album=%s ep=%s 迁移旧目录失败 %s: %s',
+                                album.id, number, entry.name, exc)
+                    continue
+                self._cleanup_legacy_album_dir(entry)
+                old_id = match.group(2)
+                try:
+                    self.state.delete_album(old_id)
+                except Exception as exc:
+                    LOG.debug('delete legacy album row %s failed: %s', old_id, exc)
+                LOG.info('album=%s ep=%s 迁移旧版单集目录: %s -> %s',
+                         album.id, number, entry.name, target.name)
+                return target
+        return None
+
     def sync_album(self, album_id: str, category: dict, *,
                    metadata_only: bool = False,
                    max_episodes: int | None = None,
                    force: bool = False) -> dict:
-        detail = self.client.video_detail(str(album_id))
-        album = album_from_detail(detail, category['name'])
-        if album.cover_url:
-            album = replace(album, cover_url=self.client.image_url(album.cover_url))
+        group = self._group_for(album_id, category)
+        if group is None:
+            raise RuntimeError(f'未找到剧集 {album_id}（可能已下架或分类已调整）')
+        entries = list(group['episodes'])
+        if max_episodes is not None:
+            entries = entries[:max_episodes]
+        first = group['episodes'][0]
+        first_item = first.get('item') or {}
+        tags: list[str] = []
+        for entry in group['episodes']:
+            for tag in (entry.get('item') or {}).get('tags') or []:
+                name = tag.get('name') if isinstance(tag, dict) else str(tag)
+                name = str(name or '').strip()
+                if name and name not in tags:
+                    tags.append(name)
+        cover = self.client.image_url(str(first_item.get('cover') or
+                                          first_item.get('horizontalCover') or ''))
+        year = 0
+        for key in ('publishedAt',):
+            match = re.match(r'(20\d{2})', str(first_item.get(key) or ''))
+            if match:
+                year = int(match.group(1))
+                break
+        plot = ''
+        detail0 = None
+        try:
+            detail0 = self.client.video_detail(first['video_id'])
+        except Exception as exc:
+            LOG.debug('album=%s load first video detail failed: %s', group['id'], exc)
+        if detail0:
+            plot = str(detail0.get('description') or detail0.get('seoDescription') or '').strip()
+            for tag in detail0.get('tags') or []:
+                name = tag.get('name') if isinstance(tag, dict) else str(tag)
+                name = str(name or '').strip()
+                if name and name not in tags:
+                    tags.append(name)
+        all_numbers = [int(entry['episode']) for entry in group['episodes']]
+        album = Album(group['id'], category['name'], group['title'], plot, year,
+                      tags, len(all_numbers), False, cover, all_numbers)
         album_dir = self._album_dir(album, category)
         self.state.upsert_album(album.id, album.category, album.title,
                                 album.episode_count, album.ended,
@@ -256,34 +398,29 @@ class Archiver:
         poster = album_dir / 'poster.jpg'
         if not valid_cover(poster):
             self._sync_cover(album, poster)
-        # 只处理官网开放的集（新站每部通常只放开前几集，其余要 App）
-        numbers = list(album.available_episodes) or list(range(1, album.episode_count + 1))
-        if max_episodes is not None:
-            numbers = numbers[:max_episodes]
-        limit = len(numbers)
+        limit = len(entries)
         done = 0
         failed_episodes: list[int] = []
-        pending = [n for n in numbers if not self.state.episode_done(album.id, n)]
+        pending = [e for e in entries if not self.state.episode_done(album.id, e['episode'])]
         if pending and not metadata_only:
             LOG.info('album=%s [%s] 开始同步: 待下载 %d/%d 集', album.id, album.title, len(pending), limit)
-        for number in numbers:
+        for entry in entries:
+            number = int(entry['episode'])
+            video_id = str(entry['video_id'])
             video = season_dir / build_episode_filename(album.title, number)
             ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
             if metadata_only:
                 write_episode_nfo(video.with_suffix('.nfo'), album, ep)
                 continue
             if self.state.episode_done(album.id, number):
-                # The file was downloaded under an older title, so its name no
-                # longer matches the one derived from the current title; keep
-                # the sidecar next to the video it actually describes.
                 recorded = self._recorded_video_path(album.id, number) or video
                 if not recorded.with_suffix('.nfo').exists():
                     write_episode_nfo(recorded.with_suffix('.nfo'), album, ep)
                 done += 1
                 continue
-            # A rename on the site must not trigger a re-download of episodes
-            # that are already sitting in this folder under the old name.
             existing = self._find_episode_video(season_dir, number)
+            if existing is None:
+                existing = self._claim_legacy_episode(album, number, category['library'], season_dir)
             if existing is None:
                 write_episode_nfo(video.with_suffix('.nfo'), album, ep)
                 if video.exists():
@@ -310,13 +447,14 @@ class Archiver:
                     if age is not None and age.total_seconds() < self.failure_cooldown_hours * 3600:
                         LOG.info('album=%s ep=%s in cooldown, skipping', album.id, number)
                         continue
-            LOG.info('album=%s [%s] 第 %d/%d 集 开始下载...', album.id, album.title, number, limit)
+            LOG.info('album=%s [%s] 第 %d/%d 集 开始下载 (video=%s)...',
+                     album.id, album.title, number, limit, video_id)
             last = None
             succeeded = False
             for attempt in range(1, self.retries + 1):
                 try:
-                    source = self.client.play(album.id, number)
-                    info = download_hls(source.url, video, self.client.page_referer(album.id),
+                    source = self.client.play_video(video_id)
+                    info = download_hls(source.url, video, self.client.page_referer(video_id),
                                         self.minimum_duration, timeout=self.episode_timeout,
                                         session=self.client.session, headers=source.headers)
                     self.state.mark_episode(album.id, number, str(video), 'done',
@@ -330,14 +468,13 @@ class Archiver:
                 except Exception as exc:
                     last = exc
                     err_msg = str(exc).lower()
-                    # 网络层抖动（5xx / 超时 / 连接被重置）必须重试；
-                    # 只有“站点明确说这集没了”才算永久失败。
                     transient = any(k in err_msg for k in (
                         'http 5', '502', '503', '504', 'timeout', 'timed out',
                         'connection', 'reset', 'eof', 'broken pipe'))
                     is_permanent = (not transient) and any(k in err_msg for k in (
                         'empty video_url', 'play endpoint failed', 'not found', '404', '403',
-                        '不存在', '已下架', '下架', '加密通道未启用', '不在官网开放列表'
+                        '不存在', '已下架', '下架', '加密通道未启用', '不在官网开放列表',
+                        '没有官网开放的可播放集'
                     ))
                     LOG.warning('album=%s ep=%s attempt=%s failed=%s',
                                 album.id, number, attempt, exc)
@@ -348,9 +485,6 @@ class Archiver:
                     if attempt < self.retries:
                         time.sleep([5, 15, 30][min(attempt - 1, 2)])
             if not succeeded:
-                # Recorded even for permanent failures so the cooldown applies,
-                # the WebUI shows the episode as failed, and later syncs do not
-                # keep hammering a withdrawn episode.
                 self.state.mark_episode(album.id, number, str(video), 'failed')
                 failed_episodes.append(number)
                 LOG.error('album=%s ep=%s giving up after %s attempt(s): %s',

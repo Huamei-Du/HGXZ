@@ -245,6 +245,29 @@ class HuangguoClient:
         return (f'{self.api_base}/officialWebsite/video/'
                 f'{quote(str(video_id), safe="")}/m3u8/{tail}')
 
+    def play_video(self, video_id) -> PlaySource:
+        """取单条视频自己开放的那一集（官网每条视频就是剧集的一集）。"""
+        detail = self.video_detail(str(video_id))
+        return self.play_detail(detail)
+
+    def play_detail(self, detail: dict) -> PlaySource:
+        items = []
+        for item in detail.get('episodes') or []:
+            if not isinstance(item, dict) or not str(item.get('url') or '').strip():
+                continue
+            try:
+                number = int(item.get('episode') or 0)
+            except (TypeError, ValueError):
+                number = 0
+            if number >= 1:
+                items.append((number, item))
+        if not items:
+            raise RuntimeError(
+                f'视频 {detail.get("id")} 没有官网开放的可播放集（需要 App）')
+        items.sort(key=lambda pair: pair[0])
+        item = items[0][1]
+        return PlaySource(url=self.m3u8_url(str(detail['id']), str(item['url'])), source='newsite')
+
     def play(self, album_id, episode: int) -> PlaySource:
         detail = self._details.get(str(album_id)) or self.video_detail(str(album_id))
         episodes: dict[int, dict] = {}

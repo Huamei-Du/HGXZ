@@ -171,6 +171,15 @@ class StateDB:
             self.conn.commit()
             return True
 
+    def delete_album(self, album_id) -> bool:
+        """删除一张专辑及其剧集记录（旧版按单条视频建的错误目录迁移后清理）。"""
+        album_id = str(album_id)
+        with self._lock:
+            cur = self.conn.execute('DELETE FROM albums WHERE id=?', (album_id,))
+            self.conn.execute('DELETE FROM episodes WHERE album_id=?', (album_id,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
     def album_is_complete(self, album_id, episode_count: int) -> bool:
         with self._lock:
             rows = self.conn.execute(

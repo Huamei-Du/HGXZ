@@ -5,16 +5,22 @@ from html import unescape
 from io import BytesIO
 from pathlib import Path
 from xml.etree.ElementTree import Element, SubElement, ElementTree, indent
+import hashlib
 import json
 import re
 
-# 旧站是数字 ID，新站（huangguo.com）是 24 位十六进制 ID，目录后缀两种都认。
+# 旧站是数字 ID，新站视频是 24 位十六进制 ID，现在剧集分组又用 s+12位hash。
 ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[huangguo-([0-9A-Za-z]+)\]$')
 
-# 新站标题尾部常带 SEO 尾巴（「黄果短剧免费在线观看」「黄果短剧线上看」……），
-# 放进目录名/文件名之前先清掉。
-_SEO_TAIL_RE = re.compile(
-    r'\s*(?:[-|｜–—]\s*)?(?:黄果短剧\s*)?(?:免费)?(?:在线观看|在线看|线上看|高清在线观看)\s*$')
+# 新站标题尾部常带 SEO 尾巴（「黄果短剧免费在线观看」「黄果都市短剧在线看」
+# 「短剧在线观看」「…免费在线观看 黄果短剧」……），放进目录名前循环剥掉。
+_SEO_TAIL_RES = (
+    re.compile(
+        r'\s*(?:[-|｜–—]\s*)?(?:黄果[\u4e00-\u9fff]{0,4}短剧|短剧)?\s*'
+        r'(?:免费|全集|高清)?\s*'
+        r'(?:在线观看|在线看|线上看|高清观看|免费观看|免费看|抢先看|首集免费看|首集在线看)\s*$'),
+    re.compile(r'\s*黄果[\u4e00-\u9fff]{0,4}短剧\s*$'),
+)
 
 # 分类名里的分隔符/空白在站点不同页面上写法不一，比较前统一去掉。
 _CATEGORY_SEPARATORS = re.compile(r'[\s\u3000\-_·・/、|]+')
@@ -71,8 +77,10 @@ class Episode:
 def clean_title(value: str) -> str:
     """去掉标题尾部的 SEO 尾巴，返回适合做目录/文件名的标题。"""
     text = re.sub(r'\s+', ' ', str(value or '')).strip()
-    while True:
-        trimmed = _SEO_TAIL_RE.sub('', text).strip()
+    for _ in range(5):
+        trimmed = text
+        for pattern in _SEO_TAIL_RES:
+            trimmed = pattern.sub('', trimmed).strip()
         if not trimmed or trimmed == text:
             break
         text = trimmed
@@ -83,6 +91,175 @@ def title_key(value: str) -> str:
     """用于新旧站点标题比对的归一化串：去 SEO 尾、去空白标点、转小写。"""
     text = clean_title(value).lower()
     return re.sub(r'[\s\u3000\-_·・:：,，.。!！?？/\\|、()（）\[\]【】]+', '', text)
+
+
+# ------------------------------------------------------------ 新站剧集归组
+
+_CN_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
+              '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+_CN_UNITS = {'十': 10, '百': 100}
+_EP_PATTERNS = (
+    ('ep', re.compile(r'(?i)(?<![A-Za-z])EP\s*(\d{1,3})')),
+    ('diji', re.compile(r'第\s*([0-9零〇一二两三四五六七八九十百]{1,4})\s*[集話话]')),
+    ('update', re.compile(r'更新至\s*(\d{1,3})\s*集')),
+    ('part', re.compile(r'([上中下])\s*集')),
+    ('first', re.compile(r'首集')),
+)
+_TRIM_CHARS = ' \u3000-—|｜·•,，:：、/\\'
+
+
+def _cn_number(text: str) -> int | None:
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    total = section = number = 0
+    for char in text:
+        if char in _CN_DIGITS:
+            number = _CN_DIGITS[char]
+        elif char in _CN_UNITS:
+            unit = _CN_UNITS[char]
+            if number == 0:
+                number = 1
+            section += number * unit
+            number = 0
+        else:
+            return None
+    return section + number
+
+
+def _find_episode_marker(text: str):
+    """返回 (start, end, episode, kind)；找不到返回 None。"""
+    found = []
+    for kind, pattern in _EP_PATTERNS:
+        for match in pattern.finditer(text):
+            if kind == 'part':
+                episode = {'上': 1, '中': 2, '下': 3}[match.group(1)]
+            elif kind == 'first':
+                episode = 1
+            else:
+                episode = _cn_number(match.group(1))
+            if episode and episode >= 1:
+                found.append((match.start(), match.end(), episode, kind))
+    if not found:
+        return None
+    found.sort(key=lambda item: item[0])
+    # 「首集」只当兜底（标题尾部常见“首集免费看”），有 EP/第N集 时让位
+    strong = [item for item in found if item[3] != 'first']
+    return (strong or found)[0]
+
+
+def _compact_len(text: str) -> int:
+    return len(title_key(text))
+
+
+def _first_segment(text: str) -> str:
+    parts = [p for p in re.split(r'\s+', text.strip()) if p]
+    return parts[0] if parts else text.strip()
+
+
+def parse_series(value: str) -> tuple[str, int | None]:
+    """新站每条视频其实是一集，标题格式是「剧名 第X集/EPX 剧情简介 …」。
+
+    从标题里拆出剧名与集号：
+    - 找 EPn / 第X集 / 上中下集 / 更新至N集 等集数标记，标记前即剧名；
+    - 标记前太长（简介混在剧名前，如「战锤真末日 我把… EP3」）就取第一段；
+    - 没有集数标记时取第一段作剧名（如「圣诞淫铃 豪宅劫案…」），集号交给
+      归组时按顺序补。
+    """
+    cleaned = clean_title(value)
+    if not cleaned:
+        return '', None
+    marker = _find_episode_marker(cleaned)
+    series = ''
+    episode: int | None = None
+    if marker:
+        start, _end, episode, kind = marker
+        prefix = cleaned[:start].strip(_TRIM_CHARS)
+        if kind == 'first' or _compact_len(prefix) > 14:
+            prefix = _first_segment(prefix)
+        series = prefix.strip(_TRIM_CHARS)
+    if not series:
+        series = _first_segment(cleaned).strip(_TRIM_CHARS)
+    return series or cleaned, episode
+
+
+def series_id(series: str) -> str:
+    """剧名 → 稳定专辑 ID（s + 12 位 sha1），改集数/换视频 ID 都不变。"""
+    return 's' + hashlib.sha1(title_key(series).encode('utf-8')).hexdigest()[:12]
+
+
+def build_series_groups(videos: list[dict]) -> list[dict]:
+    """把新站标签下的视频条目按剧名归组，并分配不冲突的集号。
+
+    同一部剧在官网是每集一条独立视频（各自 playletId 不同），这里按标题
+    拆出的剧名合并成一张专辑；同集号重复上传只保留最新的一条，没标集号
+    的条目按发布顺序补最小空号。
+    """
+    raw_groups: dict[str, dict] = {}
+    for item in videos or []:
+        if not isinstance(item, dict):
+            continue
+        vid = str(item.get('id') or '').strip()
+        if not vid:
+            continue
+        raw_title = str(item.get('title') or '').strip()
+        series, parsed_ep = parse_series(raw_title)
+        if not series:
+            series = clean_title(raw_title) or f'视频-{vid}'
+        sid = series_id(series)
+        group = raw_groups.setdefault(sid, {'id': sid, 'variants': {}, 'candidates': []})
+        group['variants'][series] = group['variants'].get(series, 0) + 1
+        group['candidates'].append({
+            'video_id': vid,
+            'title': clean_title(raw_title) or raw_title,
+            'series_text': series,
+            'parsed_episode': parsed_ep,
+            'item': item,
+        })
+
+    result: list[dict] = []
+    for group in raw_groups.values():
+        variants = group['variants']
+        title = min(variants, key=lambda s: (len(s.replace(' ', '')), -variants[s], s))
+        candidates = sorted(group['candidates'],
+                            key=lambda e: (str((e['item'].get('publishedAt') or '')), e['video_id']))
+        # 预告片不占正片集号：同组有正片时直接跳过预告
+        trailers = [e for e in candidates if '预告' in e['title']]
+        if trailers and len(trailers) < len(candidates):
+            candidates = [e for e in candidates if '预告' not in e['title']]
+        chosen: dict[int, dict] = {}
+        unnumbered: list[dict] = []
+        skipped = 0
+        for entry in candidates:
+            ep = entry['parsed_episode']
+            if ep is None:
+                unnumbered.append(entry)
+                continue
+            existing = chosen.get(ep)
+            if existing is None:
+                chosen[ep] = entry
+            else:
+                skipped += 1
+                # 同集号重复上传：保留发布更新的一条
+                if (str(entry['item'].get('publishedAt') or ''), len(entry['title'])) >= \
+                        (str(existing['item'].get('publishedAt') or ''), len(existing['title'])):
+                    chosen[ep] = entry
+        next_free = 1
+        for entry in unnumbered:
+            while next_free in chosen:
+                next_free += 1
+            entry['episode'] = next_free
+            chosen[next_free] = entry
+            next_free += 1
+        episodes = []
+        for ep, entry in sorted(chosen.items()):
+            entry['episode'] = ep
+            episodes.append(entry)
+        if episodes:
+            result.append({'id': group['id'], 'title': title, 'episodes': episodes,
+                           'skipped_duplicates': skipped})
+    return result
 
 
 def album_from_detail(detail: dict, category: str) -> Album:
