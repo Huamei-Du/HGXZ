@@ -439,6 +439,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 | 日志出现 `新站接口密文解密失败` / `缺少 cryptography` | 容器里没装 `cryptography`，重新 `docker pull` 新镜像即可（1.3.0 起依赖） |
 | 目录变成每个视频一个文件夹 / 每集一个目录 | 1.3.0 的临时问题：新站每条视频是一集，当时按视频建了目录。1.3.1 起按剧名归组（每部剧一个目录、集号放进 S01EXX），并会把 1.3.0 建的单集目录自动合并进对应剧集目录。升级后拉新镜像重启即可，无需手动搬文件；WebUI 里旧的单集记录会被清掉 |
 | 每部剧只下到 1 集 | 新站官网每条视频只开放一集（其余集数需要 App），且同一部剧的不同集在站内是不同视频；1.3.1 会按标题把同名剧的多集合并到同一目录，但官网没放出的集（或标题里完全没写剧名的）仍下不到 |
+| 日志出现 `HLS playlist parsed: 1 segments` 后 ffmpeg 报 `Invalid data found when processing input` / `Impossible to open '…/00000.ts'` | 播放清单地址返回的不是 m3u8（常见是站点接口回了 `{"code":4001,"msg":"parameters error"}` 之类的 JSON，HTTP 状态仍是 200），旧版本会把这一行 JSON 当成 1 个分片下载。1.3.2 起会直接报「播放清单不是有效的 m3u8（地址）：接口返回 code=…」，并且失败重试前会重拉一次视频详情；升级到 1.3.2 后按报错里的地址判断是接口下发的播放地址过期还是请求被拦即可 |
 | 日志出现 `HTTP 403 (forbidden)` | 1.2.1 起同一行会带 `server=…; body=…` 摘要：`body=Request blocked` 且 `server=CloudFront` 说明出口地区/IP 被 CloudFront WAF 拦截（大陆出口很常见），把代理切换到韩国/日本/新加坡/美国等海外节点；`body=Just a moment` / `cf-mitigated=challenge` 是 Cloudflare 挑战页；`body` 写明 rate limit 多为出口 IP 被拉黑。若所有备用域名同时 403，几乎都是出口被封而非指纹问题；也可先试换 `site.browser.profile`（如 `chrome136`）、调大 `site.request_interval` |
 | 日志出现 `BlockedError` / `请求被拦` | 同上，说明 CDN 识别到了异常流量。连续出现时先确认出网 IP 是否被站点拉黑 |
 | 日志出现 `未安装 curl_cffi，退化为 urllib 传输层` | 容器/环境里缺 `curl_cffi`，只能挡请求头级检测。重装依赖：`pip install "curl_cffi>=0.7"` |

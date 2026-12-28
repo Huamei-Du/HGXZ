@@ -240,8 +240,16 @@ class HuangguoClient:
             detail = self.video_detail(str(album_id))
         return self.image_url(detail.get('cover') or detail.get('horizontalCover') or '')
 
+    def forget_detail(self, key) -> None:
+        """丢掉内存里的详情缓存，强制重拉（接口下发的播放地址过期/换了时用）。"""
+        self._details.pop(str(key).strip(), None)
+
     def m3u8_url(self, video_id: str, episode_url: str) -> str:
-        tail = str(episode_url or '').lstrip('/')
+        raw = str(episode_url or '').strip()
+        if raw.startswith(('http://', 'https://')):
+            # 接口偶尔直接下发绝对地址，别再去拼自己的前缀
+            return raw
+        tail = raw.lstrip('/')
         return (f'{self.api_base}/officialWebsite/video/'
                 f'{quote(str(video_id), safe="")}/m3u8/{tail}')
 

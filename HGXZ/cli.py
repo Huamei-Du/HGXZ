@@ -468,6 +468,11 @@ class Archiver:
                 except Exception as exc:
                     last = exc
                     err_msg = str(exc).lower()
+                    if any(k in err_msg for k in (
+                            'm3u8', '播放清单', 'parameters error', '参数错误',
+                            '分片不是有效媒体数据')):
+                        # 可能是接口下发的播放地址过期/换了，下次重试前重拉一次详情
+                        self.client.forget_detail(video_id)
                     transient = any(k in err_msg for k in (
                         'http 5', '502', '503', '504', 'timeout', 'timed out',
                         'connection', 'reset', 'eof', 'broken pipe'))

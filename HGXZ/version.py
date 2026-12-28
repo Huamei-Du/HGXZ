@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 
-__version__ = '1.3.1'
+__version__ = '1.3.2'
 
 _RAW_COMMIT = (os.environ.get('HGXZ_BUILD_COMMIT') or '').strip()
 _RAW_TIME = (os.environ.get('HGXZ_BUILD_TIME') or '').strip()

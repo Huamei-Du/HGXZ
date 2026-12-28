@@ -73,14 +73,44 @@ def _attrs(line: str) -> dict:
     return attrs
 
 
+def _compact_preview(text: str, limit: int = 160) -> str:
+    return ' '.join(str(text or '').split())[:limit]
+
+
+def _manifest_error(text: str) -> str:
+    """播放清单地址返回 JSON 报错时（如 code=4001 parameters error）提取出来。"""
+    stripped = str(text or '').strip()
+    if not stripped.startswith('{'):
+        return ''
+    try:
+        payload = json.loads(stripped)
+    except Exception:
+        return ''
+    if not isinstance(payload, dict):
+        return ''
+    code = payload.get('code')
+    msg = payload.get('msg') or payload.get('tip') or ''
+    if code is None and not msg:
+        return ''
+    return f'接口返回 code={code} {msg}'.strip()
+
+
 def _parse_m3u8(text: str, playlist_url: str) -> dict:
     """Parse a media playlist; keys may change mid-stream so each segment
     remembers the key that was active when it was listed."""
+    body = str(text or '').lstrip('\ufeff \t\r\n')
+    if not body.startswith('#EXTM3U'):
+        # 站点/接口出错时常用 HTTP 200 回一段 JSON（例如 code=4001
+        # parameters error）；以前会被当成“1 个分片”去下载，最后只得到
+        # ffmpeg 的 Invalid data found，看不出真正原因。这里直接报清楚。
+        reason = _manifest_error(body) or f'返回内容: {_compact_preview(body)}'
+        raise RuntimeError(
+            f'播放清单不是有效的 m3u8（{playlist_url}）：{reason}')
     key_uri = None
     iv = None
     sequence = 0
     segments: list[dict] = []
-    for line in text.splitlines():
+    for line in body.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -101,6 +131,10 @@ def _parse_m3u8(text: str, playlist_url: str) -> dict:
             else:
                 raise RuntimeError(f'unsupported key method: {method}')
         elif not line.startswith('#'):
+            # 只接受像 URL / 相对路径的行；HTML/JSON 残片不当分片
+            if (len(line) > 2048 or any(ch in line for ch in ' \t"{}<>')
+                    or not ('/' in line or re.search(r'\.(?:ts|m4s|mp4|aac|m4a|m4v)(?:\?|$)', line))):
+                continue
             segments.append({
                 'url': urljoin(playlist_url, line),
                 'key_uri': key_uri,
@@ -108,6 +142,16 @@ def _parse_m3u8(text: str, playlist_url: str) -> dict:
             })
             sequence += 1
     return {'segments': segments}
+
+
+def _looks_like_media(data: bytes) -> bool:
+    """粗验分片是否像 TS / fMP4：地图错误或密钥不对时能早早发现。"""
+    if not data:
+        return False
+    if data[0] == 0x47 and (len(data) <= 188 or data[188] == 0x47):
+        return True
+    head = data[:64]
+    return any(box in head for box in (b'ftyp', b'styp', b'moof', b'sidx'))
 
 
 def _resolve_media_playlist(url: str, referer: str, timeout: float,
@@ -171,6 +215,7 @@ def download_hls(url: str, destination: Path, referer: str, minimum_duration: fl
     try:
         playlist_url, playlist_text = _resolve_media_playlist(
             url, referer, fetch_timeout, session, headers)
+        LOG.debug('HLS playlist url: %s', playlist_url)
         parsed = _parse_m3u8(playlist_text, playlist_url)
         segments = parsed['segments']
         if not segments:
@@ -202,6 +247,9 @@ def download_hls(url: str, destination: Path, referer: str, minimum_duration: fl
                                           session, headers=headers)
                             if key_uri:
                                 data = _decrypt_segment(data, keys[key_uri], segment['iv'])
+                            if not _looks_like_media(data):
+                                raise RuntimeError(
+                                    f'分片不是有效媒体数据（{len(data)} 字节，开头 {data[:16].hex()}）')
                             break
                         except Exception as exc:
                             last_error = exc
