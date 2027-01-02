@@ -378,7 +378,9 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
     "browser": { "profile": "chrome" },
     "categories": [
       { "name": "AI漫剧", "path": "/tags/aimj", "library": "AI漫剧" },
-      { "name": "黄果短剧", "path": "/tags/hgdj", "library": "黄果短剧" }
+      { "name": "黄果短剧", "path": "/tags/hgdj", "library": "黄果短剧" },
+      { "name": "黄果原创", "path": "/tags/huangguo", "library": "黄果原创" },
+      { "name": "果果女神", "path": "/tags/guoguonvshen", "library": "果果女神" }
     ]
   },
   "download": {
