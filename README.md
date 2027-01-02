@@ -114,6 +114,12 @@ print(d['http_version'], d['tls']['ja4'])"
   - 加 `--dry-run`（或 WebUI 的 `/api/reorganize?dry_run=true`）只打印计划，
     不移动文件也不改状态库。重复执行是幂等的；目标已存在同名集文件时保留两份、
     不覆盖，并在日志里警告。
+- **容器里跑子命令不再被误当 daemon（1.4.1）**：镜像带 `ENV DAEMON=true`，
+  1.4.0 及之前 `docker exec HGXZ python -m HGXZ.cli --reorganize`（或
+  `docker run … --reorganize --dry-run`）会被这个默认值拖进 daemon 模式，等于
+  又起一个常驻实例并触发整轮同步；1.4.1 起只要命令行给出 `--reorganize` /
+  `--scan-existing` / `--rebuild-covers` / `--only-id` 等子命令就按子命令执行，
+  只有不带任何动作参数时才由 `DAEMON=true` 进入常驻模式。
 - **地区限制**：新旧域名的前台都在 CloudFront 后面，大陆出口（包括走国内代理
   节点）返回 403 `Request blocked`。需要在代理上选**海外节点**（韩国/日本/
   新加坡/美国等），或在能直连海外的时间段跑。
@@ -458,7 +464,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 | 容器启动后立即退出并报 JSON 解析错误 | `config.json` 内容不合法或为空文件。检查文件是否为合法 JSON |
 | 日志出现 `SSL: WRONG_VERSION_NUMBER`，或**所有**地址都返回 `HTTP 404` | DNS 污染。确认 `HTTP_PROXY`/`HTTPS_PROXY` 已设置为局域网代理，且 `NO_PROXY` **不要**包含 `huangguo.com`、`dqsibjrdsxx5r.cloudfront.net` |
 | 分类报「没有返回任何作品」/「未找到分类」 | 新站分类是标签，`site.categories[].path` 要写 `/tags/<slug>`（如 `/tags/aimj`），旧的 `/ai-duanju/`、`/ai-manju/` 在新站已不存在。分类 slug 会随站点改版变化（AI漫剧的 `aimanjud` 已改成 `aimj`）；1.4.0 起 slug 失效时会按配置的 `name` 自动匹配并打警告日志，看到 `分类 '…' 的地址 /tags/… 已失效…按分类名匹配到 /tags/…` 顺手把 config 里的 `path` 改成日志给的地址即可。slug 可在网站分类页地址栏里看到，或直接填标签的 24 位 id |
-| 之前下载的剧集还躺在旧分类目录 / 换了分类配置 | 升级 1.4.0 后在 WebUI 点顶部 **🗂 重建分类**（或 `docker exec HGXZ python -m HGXZ.cli --config /config/config.json --reorganize`）。它会按当前 config 的 `categories[].library` 把 `<媒体根>/<旧库>/剧名 [huangguo-…]` 移进对应新库目录，合并同一部剧的旧站数字 ID 目录 / 1.3.0 单集目录，并重建状态库。想先看计划加 `--dry-run`。日志里 `N 个目录不在当前配置的分类里` 的是站点已下架/匹配不到的老剧，保持原位；要一起归进某库可在 config 里补对应分类标签后再跑一次 |
+| 之前下载的剧集还躺在旧分类目录 / 换了分类配置 | 升级 1.4.0 后在 WebUI 点顶部 **🗂 重建分类**（或 `docker exec HGXZ python -m HGXZ.cli --config /config/config.json --reorganize`，1.4.1 起容器内直接执行即可；1.4.0 及之前会被 `DAEMON=true` 误带进常驻模式）。它会按当前 config 的 `categories[].library` 把 `<媒体根>/<旧库>/剧名 [huangguo-…]` 移进对应新库目录，合并同一部剧的旧站数字 ID 目录 / 1.3.0 单集目录，并重建状态库。想先看计划加 `--dry-run`。日志里 `N 个目录不在当前配置的分类里` 的是站点已下架/匹配不到的老剧，保持原位；要一起归进某库可在 config 里补对应分类标签后再跑一次 |
 | 日志出现 `新站接口密文解密失败` / `缺少 cryptography` | 容器里没装 `cryptography`，重新 `docker pull` 新镜像即可（1.3.0 起依赖） |
 | 目录变成每个视频一个文件夹 / 每集一个目录 | 1.3.0 的临时问题：新站每条视频是一集，当时按视频建了目录。1.3.1 起按剧名归组（每部剧一个目录、集号放进 S01EXX），并会把 1.3.0 建的单集目录自动合并进对应剧集目录。升级后拉新镜像重启即可，无需手动搬文件；WebUI 里旧的单集记录会被清掉 |
 | 每部剧只下到 1 集 | 新站官网每条视频只开放一集（其余集数需要 App），且同一部剧的不同集在站内是不同视频；1.3.1 会按标题把同名剧的多集合并到同一目录，但官网没放出的集（或标题里完全没写剧名的）仍下不到 |

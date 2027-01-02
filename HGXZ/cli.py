@@ -1039,13 +1039,25 @@ def main() -> int:
                         help='扫描媒体目录，将已有视频注册到状态库')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--daemon', action='store_true',
-                        default=os.environ.get('DAEMON', '').lower() in ('1', 'true', 'yes'),
+                        default=False,
                         help='常驻运行：启动后同步一次，之后每天定时同步，同时开启 WebUI')
     parser.add_argument('--schedule', default=os.environ.get('SCHEDULE', '03:30'),
                         help='--daemon 模式下的每日同步时间 HH:MM')
     parser.add_argument('--port', type=int, default=8099,
                         help='WebUI 端口（默认 8099）')
     args = parser.parse_args()
+    # 镜像里 ENV DAEMON=true 是为了「不传参数」时也常驻；但只要命令行给了子命令
+    # （--reorganize / --scan-existing / --only-id ...），就必须执行子命令，不能被
+    # 环境变量拖进 daemon 模式。1.4.1 修复：此前 docker run 镜像 --reorganize
+    # 会被默认值带进 daemon，等于又起一个常驻实例并触发整轮同步。
+    action_requested = (
+        args.reorganize or args.scan_existing or args.rebuild_covers
+        or args.metadata_only or args.only_id is not None
+        or args.max_albums is not None or args.max_episodes is not None
+    )
+    if not args.daemon and not action_requested and \
+            os.environ.get('DAEMON', '').lower() in ('1', 'true', 'yes'):
+        args.daemon = True
 
     logging.basicConfig(level=logging.INFO,
                         format='%(asctime)s %(levelname)s %(message)s')
