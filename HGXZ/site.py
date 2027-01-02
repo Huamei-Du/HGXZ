@@ -283,6 +283,26 @@ class HuangguoClient:
                         path, self.MAX_PAGES)
         return videos
 
+    def search_videos(self, keyword: str, page_size: int = 50) -> list[dict]:
+        """站点搜索（``/search``），返回列表条目（字段与分类列表一致）。
+
+        分类标签只列出挂了该标签的视频，有些旧集不在已配置分类里，但用剧名
+        搜索还能搜到；发现阶段用它把同一部剧的其它集补齐。
+        """
+        keyword = str(keyword or '').strip()
+        if not keyword:
+            return []
+        data = self._api('/search', {
+            'keyword': keyword, 'pageNumber': 1, 'pageSize': page_size,
+        })
+        if isinstance(data, dict):
+            items = data.get('list') or []
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = []
+        return [item for item in items if isinstance(item, dict)]
+
     def video_detail(self, key) -> dict:
         key = str(key).strip()
         if key in self._details:

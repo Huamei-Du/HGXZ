@@ -94,6 +94,10 @@ print(d['http_version'], d['tls']['ja4'])"
   下载器只下每条视频官网开放的那一集，不会去试未开放集、也不会每轮记失败；
   `totalEpisode` 是 App 内总集数，不代表官网能下到。同一部剧不同集的视频分别
   发布，程序按上面规则合并，所以能下到官网放出的那些集（如「胡太太」系列 4 集）。
+  官网对多数剧**只上架一集**（常常是最新一集），这些剧下载器也只能拿到这一集，
+  目录里只有 `S01E08.mp4` 之类是站点本身没放其它集，不是漏下。1.5.0 起会把
+  分散在不同分类标签下的同剧集合并（见下），并再用站点搜索接口补一遍分类里
+  没有列出的旧集。
 - **标题去 SEO 尾巴**：新站标题带「黄果短剧免费在线观看」「线上看」之类后缀，
   做目录/文件名前会自动清掉。
 - **旧媒体库自动复用**：首次用新 ID 同步时，会按净标题在媒体库里找旧站建的
@@ -120,6 +124,14 @@ print(d['http_version'], d['tls']['ja4'])"
   又起一个常驻实例并触发整轮同步；1.4.1 起只要命令行给出 `--reorganize` /
   `--scan-existing` / `--rebuild-covers` / `--only-id` 等子命令就按子命令执行，
   只有不带任何动作参数时才由 `DAEMON=true` 进入常驻模式。
+- **跨分类合并同剧 + 搜索补集（1.5.0）**：之前每个分类各自归组再按剧集 ID
+  去重，同一部剧的集分散在不同标签下时会整组丢掉后面的集（例如「媳妇帮我追
+  老师」EP7 只在黄果原创、EP8 只在黄果短剧，结果目录里只剩 E08）。1.5.0 起
+  先按配置顺序把全部分类的视频按视频 ID 去重，再统一按剧名归组（整部剧归入
+  组内视频所属分类中最靠前的那个）；分组后再对每部剧用站点搜索接口
+  （`/search?keyword=剧名`）查一遍，把不在任何已配置分类里但还能搜到的同剧
+  旧集补进来（只收剧名 hash 完全相同的条目）。搜索补集默认开启，可在 config
+  里写 `"site": { "search_fill": false }` 关闭。
 - **地区限制**：新旧域名的前台都在 CloudFront 后面，大陆出口（包括走国内代理
   节点）返回 403 `Request blocked`。需要在代理上选**海外节点**（韩国/日本/
   新加坡/美国等），或在能直连海外的时间段跑。
@@ -412,6 +424,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 | `site.timeout` | 单次请求超时（秒） | `30` |
 | `site.browser.profile` | 伪装用的浏览器指纹：`chrome` / `chrome142` / `chrome136` / `chrome131`（与站点过不去时可换一个试试） | `chrome` |
 | `site.browser.proxy` | 可选，单独给抓取会话指定代理（如 `http://192.168.1.2:7890`）；留空则沿用 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量 | 空 |
+| `site.search_fill` | 发现阶段是否用站点搜索接口给每部剧再补一遍分类标签里没列出的旧集（每部剧 1 次搜索请求，278 部剧约多花 4~9 分钟，换来少数旧集不丢）；不写则默认开启 | `true` |
 | `site.categories` | 抓取的标签分类与对应生成的 Emby 媒体库目录名；`path` 写 `/tags/<slug>`（也接受 slug 或 24 位标签 id）。站内常见标签：`/tags/aimj`（AI漫剧）、`/tags/hgdj`（黄果短剧）、`/tags/huangguo`（黄果原创）、`/tags/guoguonvshen`（果果女神）。同一个剧可能带多个标签，按配置里的先后顺序先到先得。`library` 是 `<download.root>` 下的子目录名，改完可用「重建分类」把旧目录归过去 | — |
 | `download.root` | 视频下载根目录（对应容器内 `/media`） | `/media` |
 | `download.retries` | 单集重试次数 | `3` |
@@ -467,7 +480,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 | 之前下载的剧集还躺在旧分类目录 / 换了分类配置 | 升级 1.4.0 后在 WebUI 点顶部 **🗂 重建分类**（或 `docker exec HGXZ python -m HGXZ.cli --config /config/config.json --reorganize`，1.4.1 起容器内直接执行即可；1.4.0 及之前会被 `DAEMON=true` 误带进常驻模式）。它会按当前 config 的 `categories[].library` 把 `<媒体根>/<旧库>/剧名 [huangguo-…]` 移进对应新库目录，合并同一部剧的旧站数字 ID 目录 / 1.3.0 单集目录，并重建状态库。想先看计划加 `--dry-run`。日志里 `N 个目录不在当前配置的分类里` 的是站点已下架/匹配不到的老剧，保持原位；要一起归进某库可在 config 里补对应分类标签后再跑一次 |
 | 日志出现 `新站接口密文解密失败` / `缺少 cryptography` | 容器里没装 `cryptography`，重新 `docker pull` 新镜像即可（1.3.0 起依赖） |
 | 目录变成每个视频一个文件夹 / 每集一个目录 | 1.3.0 的临时问题：新站每条视频是一集，当时按视频建了目录。1.3.1 起按剧名归组（每部剧一个目录、集号放进 S01EXX），并会把 1.3.0 建的单集目录自动合并进对应剧集目录。升级后拉新镜像重启即可，无需手动搬文件；WebUI 里旧的单集记录会被清掉 |
-| 每部剧只下到 1 集 | 新站官网每条视频只开放一集（其余集数需要 App），且同一部剧的不同集在站内是不同视频；1.3.1 会按标题把同名剧的多集合并到同一目录，但官网没放出的集（或标题里完全没写剧名的）仍下不到 |
+| 每部剧只下到 1 集 / 某部剧只有某一集（如目录里只有 `S01E08.mp4`） | 两层原因：① **站点本身只上架部分集**——新站官网每条视频是一个单集剧（`totalEpisode=1`），对多数剧只放出 1 集（常是最新一集，如「媳妇帮我追老师」官网只有 EP7、EP8），其余集要 App，这类目录里只有那一集是正常的，下载器也拿不到更多；② 1.4.x 及之前按分类各自归组再按剧集 ID 去重，同一部剧的集分散在不同标签下时（EP7 只在黄果原创、EP8 只在黄果短剧），后一个分类里的集会被整组丢掉。1.5.0 起改为**跨分类合并**同一部剧的所有集，并用站点搜索接口把分类里没列出的旧集补进来（`site.search_fill`，默认开启）；升级后等下一轮同步或点「立即同步」即会自动把缺的集补进原目录 |
 | 日志出现 `HLS playlist parsed: 1 segments` 后 ffmpeg 报 `Invalid data found when processing input` / `Impossible to open '…/00000.ts'` | 播放清单地址返回的不是 m3u8（常见是站点接口回了 `{"code":4001,"msg":"parameters error"}` 之类的 JSON，HTTP 状态仍是 200），旧版本会把这一行 JSON 当成 1 个分片下载。1.3.2 起会直接报「播放清单不是有效的 m3u8（地址）：接口返回 code=…」，并且失败重试前会重拉一次视频详情；升级到 1.3.2 后按报错里的地址判断是接口下发的播放地址过期还是请求被拦即可 |
 | 日志出现 `HTTP 403 (forbidden)` | 1.2.1 起同一行会带 `server=…; body=…` 摘要：`body=Request blocked` 且 `server=CloudFront` 说明出口地区/IP 被 CloudFront WAF 拦截（大陆出口很常见），把代理切换到韩国/日本/新加坡/美国等海外节点；`body=Just a moment` / `cf-mitigated=challenge` 是 Cloudflare 挑战页；`body` 写明 rate limit 多为出口 IP 被拉黑。若所有备用域名同时 403，几乎都是出口被封而非指纹问题；也可先试换 `site.browser.profile`（如 `chrome136`）、调大 `site.request_interval` |
 | 日志出现 `BlockedError` / `请求被拦` | 同上，说明 CDN 识别到了异常流量。连续出现时先确认出网 IP 是否被站点拉黑 |

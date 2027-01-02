@@ -11,6 +11,7 @@
     "image_base": "https://zzzznnn.lkkwip.cn",
     "request_interval": 2,
     "timeout": 30,
+    "search_fill": true,
     "browser": {
       "profile": "chrome"
     },

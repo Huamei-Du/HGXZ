@@ -67,62 +67,155 @@ class Archiver:
 
     def discover(self) -> list[tuple[str, dict]]:
         self._groups.clear()
-        seen: set[str] = set()
+        results, _failed = self._scan_all_categories()
+        if not results:
+            return []
+        groups = self._merge_category_groups(results)
+        if self._search_fill_enabled():
+            added = self._fill_groups_by_search(groups)
+            if added:
+                LOG.info('discover: 搜索补全 %d 集（部分旧集不在分类标签列表里）', added)
         out: list[tuple[str, dict]] = []
+        for group in groups:
+            self._groups[group['id']] = group
+            out.append((group['id'], group['category']))
+        LOG.info('discover: %d 个分类 -> %d 集 -> %d 部剧（多集 %d 部）',
+                 len(results), sum(len(g['episodes']) for g in groups), len(groups),
+                 sum(1 for g in groups if len(g['episodes']) > 1))
+        return out
+
+    def _search_fill_enabled(self) -> bool:
+        """是否用站点搜索接口给每部剧补集（config: site.search_fill，默认开）。"""
+        return bool(self.config['site'].get('search_fill', True))
+
+    def _scan_all_categories(self) -> tuple[list[tuple[dict, list[dict]]],
+                                            list[tuple[dict, Exception]]]:
+        """按配置顺序拉每个分类的全部视频，返回 ``(results, failed)``。
+
+        ``results`` 是 ``[(category, videos), ...]``，``failed`` 是
+        ``[(category, error), ...]``；单个分类失败只记日志并继续（由调用方决定
+        是否因此中止，重建分类就要求全部分类都成功）。
+        """
+        results: list[tuple[dict, list[dict]]] = []
+        failed: list[tuple[dict, Exception]] = []
         for category in self.config['site']['categories']:
+            path = category.get('path') or category.get('slug') or ''
             try:
-                category_ids = self._discover_category(category)
-            except Exception as error:
+                videos = self.client.category_videos(path, name=str(category.get('name') or ''))
+                if not videos:
+                    raise RuntimeError(f'分类 {path} 没有返回任何作品（请确认标签 slug 是否正确）')
+                results.append((category, videos))
+                LOG.info('category=%s videos=%d', category.get('name'), len(videos))
+            except Exception as exc:
+                failed.append((category, exc))
                 # 单个分类挂掉（path 写错、站点改版、临时 5xx）不该把整轮同步
                 # 带走：先记清楚是哪个分类、哪个地址，再继续跑下一个。
                 LOG.error('category=%s failed (path=%s): %s; skipped, continuing',
-                          category.get('name'), category.get('path'), error)
-                continue
-            LOG.info('category=%s discovered=%d', category.get('name'), len(category_ids))
-            for album_id in category_ids:
-                if album_id not in seen:
-                    seen.add(album_id)
-                    out.append((album_id, category))
-        return out
+                          category.get('name'), path, exc)
+        return results, failed
 
-    def _discover_category(self, category: dict) -> list[str]:
-        """拉完分类标签下的全部视频，按剧名归组，返回剧集（专辑）ID 列表。"""
-        path = category.get('path') or category.get('slug') or ''
-        videos = self.client.category_videos(path, name=str(category.get('name') or ''))
-        if not videos:
-            raise RuntimeError(f'分类 {path} 没有返回任何作品（请确认标签 slug 是否正确）')
-        groups = build_series_groups(videos)
-        if not groups:
-            raise RuntimeError(f'分类 {path} 的视频条目无法归组（请检查接口返回格式）')
-        ids: list[str] = []
+    def _merge_category_groups(self, results: list[tuple[dict, list[dict]]]) -> list[dict]:
+        """跨分类把同一部剧的集合并成一个分组。
+
+        站点常把同一部剧的不同集挂在不同标签下（例如 EP7 只在黄果原创、EP8
+        只在黄果短剧），以前按分类各自归组再按剧集 ID 去重，后一个分类里
+        同一部剧的其它集会被整组丢掉。这里先按视频 ID 去重（配置顺序先到
+        先得，决定视频归属分类），再把所有分类的视频放在一起按剧名归组；
+        每部剧归入组内视频所属分类中最靠前的那个。
+        """
+        if not results:
+            return []
+        order = {id(category): idx for idx, (category, _videos) in enumerate(results)}
+        seen: set[str] = set()
+        videos: list[dict] = []
+        owner: dict[str, dict] = {}
+        for category, items in results:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                vid = str(item.get('id') or '').strip()
+                if not vid or vid in seen:
+                    continue
+                seen.add(vid)
+                videos.append(item)
+                owner[vid] = category
+        merged: list[dict] = []
+        for group in build_series_groups(videos):
+            cats = [owner[str(entry.get('video_id'))] for entry in group['episodes']
+                    if str(entry.get('video_id')) in owner]
+            category = (min(cats, key=lambda c: order.get(id(c), len(order))) if cats
+                        else results[0][0])
+            merged.append({**group, 'category': category})
+        # 保持配置里的分类顺序（同一分类内维持归组时的顺序）
+        merged.sort(key=lambda g: order.get(id(g['category']), len(order)))
+        return merged
+
+    def _fill_groups_by_search(self, groups: list[dict]) -> int:
+        """用站点搜索接口给每部剧补集，返回新增的集数。
+
+        分类标签只列出打了该标签的视频，有些旧集不在任何已配置分类里但仍能
+        被搜索到。搜索结果里只收 series_id 与当前剧相同的条目，再按原有归组
+        规则重建（同集号保留最新、没集号补空号，与分类列表里的条目一致处
+        理）。搜索失败只记 debug，不影响本轮同步。
+        """
+        search = getattr(self.client, 'search_videos', None)
+        if not callable(search):
+            return 0
+        known: set[str] = {str(e['video_id']) for g in groups for e in g['episodes']}
+        added = 0
         for group in groups:
-            ids.append(group['id'])
-            # 同一部剧可能带多个标签：按配置顺序先到先得，避免被后面的分类挪走
-            self._groups.setdefault(group['id'], {**group, 'category': category})
-        LOG.info('category=%s videos=%d series=%d', category.get('name'),
-                 len(videos), len(groups))
-        return ids
+            if not group.get('episodes'):
+                continue
+            try:
+                found = search(str(group.get('title') or ''))
+            except Exception as exc:
+                LOG.debug('album=%s 搜索补集失败: %s', group.get('id'), exc)
+                continue
+            fresh: list[dict] = []
+            rejected: list[dict] = []
+            for item in found or []:
+                if not isinstance(item, dict):
+                    continue
+                vid = str(item.get('id') or '').strip()
+                if not vid or vid in known or vid in rejected:
+                    continue
+                series, _ep = parse_series(str(item.get('title') or ''))
+                if series_id(series) != group['id']:
+                    rejected.append(item)
+                    continue
+                known.add(vid)
+                fresh.append(item)
+            if not fresh:
+                continue
+            base_items = [e['item'] for e in group['episodes'] if e.get('item')]
+            rebuilt = [g for g in build_series_groups(base_items + fresh)
+                       if g['id'] == group['id']]
+            if not rebuilt:
+                continue
+            new_group = rebuilt[0]
+            grown = len(new_group['episodes']) - len(group['episodes'])
+            group.update({k: v for k, v in new_group.items() if k != 'category'})
+            if grown > 0:
+                added += grown
+                LOG.info('album=%s [%s] 搜索补到 %d 集，现共 %d 集',
+                         group['id'], group['title'], grown, len(group['episodes']))
+        return added
 
     def _group_for(self, album_id: str, category: dict) -> dict | None:
         """取剧集分组；手动同步单部剧（WebUI/--only-id）时状态里没有，重新扫分类补。"""
         gid = str(album_id)
         if gid in self._groups:
             return self._groups[gid]
-        categories = self.config['site']['categories']
-        ordered = [category] + [c for c in categories if c is not category]
-        for cat in ordered:
-            try:
-                videos = self.client.category_videos(cat.get('path') or cat.get('slug') or '',
-                                                     name=str(cat.get('name') or ''))
-            except Exception as exc:
-                LOG.debug('reload category %s for album %s failed: %s',
-                          cat.get('name'), album_id, exc)
-                continue
-            for group in build_series_groups(videos):
-                self._groups.setdefault(group['id'], {**group, 'category': cat})
-            if gid in self._groups:
-                return self._groups[gid]
-        return None
+        results, _failed = self._scan_all_categories()
+        if not results:
+            return None
+        groups = self._merge_category_groups(results)
+        for group in groups:
+            self._groups[group['id']] = group
+        target = self._groups.get(gid)
+        if target is not None and self._search_fill_enabled():
+            self._fill_groups_by_search([target])
+        return target
 
     def _library_dirs(self, library: str) -> list[Path]:
         primary = self.root / library
@@ -571,19 +664,22 @@ class Archiver:
         - 匹配不到当前任何分类的目录保持原位不动，只在日志里列出。
         """
         self._groups.clear()
-        failed: list[str] = []
-        for category in self.config['site']['categories']:
-            try:
-                ids = self._discover_category(category)
-                LOG.info('reorganize: 分类 %s（%s）-> %d 部剧',
-                         category.get('name'), category.get('path'), len(ids))
-            except Exception as exc:
-                failed.append(f"{category.get('name')}（{category.get('path')}）: {exc}")
-                LOG.error('reorganize: 分类 %s（%s）获取失败: %s',
-                          category.get('name'), category.get('path'), exc)
+        results, failed = self._scan_all_categories()
         if failed:
             raise RuntimeError('重建分类中止：有分类获取失败，为避免把剧集归错类，'
-                               '本次没有移动任何文件。' + '；'.join(failed))
+                               '本次没有移动任何文件。' + '；'.join(
+                                   f"{c.get('name')}（{c.get('path')}）: {e}"
+                                   for c, e in failed))
+        groups_list = self._merge_category_groups(results)
+        if self._search_fill_enabled():
+            added = self._fill_groups_by_search(groups_list)
+            if added:
+                LOG.info('reorganize: 搜索补全 %d 集', added)
+        self._groups = {g['id']: g for g in groups_list}
+        for category in self.config['site']['categories']:
+            count = sum(1 for g in groups_list if g.get('category') is category)
+            LOG.info('reorganize: 分类 %s（%s）-> %d 部剧',
+                     category.get('name'), category.get('path'), count)
 
         groups = dict(self._groups)
         video_map: dict[str, str] = {}
