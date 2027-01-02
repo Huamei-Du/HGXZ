@@ -16,7 +16,8 @@ import re
 
 from .core import (ALBUM_DIR_RE, Album, Episode, build_episode_filename,
                    build_series_groups, parse_series, sanitize_filename,
-                   series_id, title_key, write_episode_nfo, write_tvshow_nfo)
+                   series_id, title_key, update_tvshow_category,
+                   write_episode_nfo, write_tvshow_nfo)
 from .download import download_hls, probe_media, validate_media
 from .cover import valid_cover, write_cover
 from .site import HuangguoClient
@@ -65,6 +66,7 @@ class Archiver:
         self.state.close()
 
     def discover(self) -> list[tuple[str, dict]]:
+        self._groups.clear()
         seen: set[str] = set()
         out: list[tuple[str, dict]] = []
         for category in self.config['site']['categories']:
@@ -86,7 +88,7 @@ class Archiver:
     def _discover_category(self, category: dict) -> list[str]:
         """拉完分类标签下的全部视频，按剧名归组，返回剧集（专辑）ID 列表。"""
         path = category.get('path') or category.get('slug') or ''
-        videos = self.client.category_videos(path)
+        videos = self.client.category_videos(path, name=str(category.get('name') or ''))
         if not videos:
             raise RuntimeError(f'分类 {path} 没有返回任何作品（请确认标签 slug 是否正确）')
         groups = build_series_groups(videos)
@@ -95,9 +97,8 @@ class Archiver:
         ids: list[str] = []
         for group in groups:
             ids.append(group['id'])
-            current = self._groups.get(group['id'])
-            if current is None or (current.get('category') or {}).get('name') == category.get('name'):
-                self._groups[group['id']] = {**group, 'category': category}
+            # 同一部剧可能带多个标签：按配置顺序先到先得，避免被后面的分类挪走
+            self._groups.setdefault(group['id'], {**group, 'category': category})
         LOG.info('category=%s videos=%d series=%d', category.get('name'),
                  len(videos), len(groups))
         return ids
@@ -111,15 +112,14 @@ class Archiver:
         ordered = [category] + [c for c in categories if c is not category]
         for cat in ordered:
             try:
-                videos = self.client.category_videos(cat.get('path') or cat.get('slug') or '')
+                videos = self.client.category_videos(cat.get('path') or cat.get('slug') or '',
+                                                     name=str(cat.get('name') or ''))
             except Exception as exc:
                 LOG.debug('reload category %s for album %s failed: %s',
                           cat.get('name'), album_id, exc)
                 continue
             for group in build_series_groups(videos):
-                current = self._groups.get(group['id'])
-                if current is None or (current.get('category') or {}).get('name') == cat.get('name'):
-                    self._groups[group['id']] = {**group, 'category': cat}
+                self._groups.setdefault(group['id'], {**group, 'category': cat})
             if gid in self._groups:
                 return self._groups[gid]
         return None
@@ -275,8 +275,11 @@ class Archiver:
         return candidates[0] if len(candidates) == 1 else None
 
     @staticmethod
-    def _cleanup_legacy_album_dir(folder: Path) -> None:
-        """清掉旧版单集目录里我们生成的元数据壳；有未知文件时留着不删。"""
+    def _cleanup_legacy_album_dir(folder: Path) -> bool:
+        """清掉旧版单集目录里我们生成的元数据壳；有未知文件时留着不删。
+
+        返回 True 表示目录已被清空删除。
+        """
         season = folder / 'Season 01'
         try:
             if season.is_dir():
@@ -297,6 +300,7 @@ class Archiver:
                 pass
         except OSError:
             pass
+        return not folder.exists()
 
     def _claim_legacy_episode(self, album, number: int, library: str,
                               season_dir: Path) -> Path | None:
@@ -344,6 +348,339 @@ class Archiver:
                          album.id, number, entry.name, target.name)
                 return target
         return None
+
+    # ---------------------------------------------------------- 重建本地分类
+
+    _VIDEO_SUFFIXES = ('.mp4', '.mkv', '.ts')
+    _EPISODE_FILE_RE = re.compile(r'\.S01E(\d+)\.(?:mp4|mkv|ts)$', re.I)
+
+    def _iter_album_dirs(self) -> list[dict]:
+        """列出媒体根下每个库目录里的 [huangguo-*] 剧集目录。"""
+        found: list[dict] = []
+        try:
+            libraries = sorted(p for p in self.root.iterdir()
+                               if p.is_dir() and not p.name.startswith('.'))
+        except OSError:
+            return found
+        for library in libraries:
+            try:
+                entries = sorted(library.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_dir() or entry.name.startswith('.'):
+                    continue
+                match = ALBUM_DIR_RE.match(entry.name)
+                if not match:
+                    continue
+                found.append({'path': entry, 'library': library.name,
+                              'title': match.group(1).strip(),
+                              'raw_id': match.group(2)})
+        return found
+
+    @classmethod
+    def _video_files(cls, folder: Path) -> list[Path]:
+        files: list[Path] = []
+        for search in (folder / 'Season 01', folder):
+            if not search.is_dir():
+                continue
+            try:
+                children = sorted(search.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                if child.is_file() and child.suffix.lower() in cls._VIDEO_SUFFIXES \
+                        and not child.name.startswith('.'):
+                    files.append(child)
+        return files
+
+    @staticmethod
+    def _episode_of_video(group: dict, video_id: str) -> int | None:
+        for entry in group.get('episodes') or []:
+            if str(entry.get('video_id')) == str(video_id):
+                try:
+                    return int(entry.get('episode') or 0) or None
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    @staticmethod
+    def _match_group_id(title: str, raw_id: str, groups: dict,
+                        video_map: dict[str, str],
+                        title_keys: dict[str, set[str]]) -> str | None:
+        """把本地剧集目录匹配到当前站点的剧集分组（返回分组 ID 或 None）。"""
+        if raw_id in groups:
+            return raw_id
+        if raw_id in video_map:
+            # 1.3.0 的单集目录：目录 ID 就是某条视频的 24 位 ID
+            return video_map[raw_id]
+        series_text, _ = parse_series(title)
+        sid = series_id(series_text)
+        if sid in groups:
+            return sid
+        key = title_key(title)
+        exact = title_keys.get(key)
+        if exact:
+            return next(iter(exact)) if len(exact) == 1 else None
+        if len(key) >= 4:
+            candidates: set[str] = set()
+            for gid, group in groups.items():
+                gkey = title_key(group['title'])
+                if len(gkey) < 4:
+                    continue
+                if key.startswith(gkey) or gkey.startswith(key):
+                    candidates.add(gid)
+            if len(candidates) == 1:
+                return candidates.pop()
+        return None
+
+    def _merge_album_dir_into(self, source: dict, group: dict, dest_dir: Path,
+                              dest_season: Path, video_map: dict[str, str],
+                              dry_run: bool, summary: dict) -> None:
+        """把一个旧剧集目录里的视频移进目标剧集目录（按 S01EXX 改名）。"""
+        src_dir: Path = source['path']
+        raw_id = source['raw_id']
+        gid = group['id']
+        videos = self._video_files(src_dir)
+        if not videos:
+            if dry_run:
+                summary['removed_dirs'] += 1
+                return
+            if self._cleanup_legacy_album_dir(src_dir):
+                summary['removed_dirs'] += 1
+                if raw_id != gid:
+                    self.state.delete_album(raw_id)
+            return
+        legacy = raw_id in video_map
+        moved_any = False
+        moved_all = True
+        for video in videos:
+            number: int | None = None
+            if legacy:
+                number = self._episode_of_video(group, raw_id)
+            if number is None:
+                match = self._EPISODE_FILE_RE.search(video.name)
+                if match:
+                    number = int(match.group(1))
+            if number is None and len(videos) == 1:
+                _, parsed_ep = parse_series(source['title'])
+                number = parsed_ep
+            if not number:
+                LOG.warning('reorganize: 无法判断集号，保留原文件 %s/%s',
+                            src_dir.name, video.name)
+                moved_all = False
+                continue
+            target = dest_season / build_episode_filename(group['title'], number,
+                                                          video.suffix.lower())
+            if not dry_run and target.exists():
+                LOG.warning('reorganize: 目标已存在，保留原文件 %s/%s（未覆盖）',
+                            src_dir.name, video.name)
+                moved_all = False
+                continue
+            LOG.info('reorganize: 合并 %s/%s -> %s/%s', src_dir.parent.name, src_dir.name,
+                     dest_dir.parent.name, target.name)
+            if dry_run:
+                moved_any = True
+                summary['merged_files'] += 1
+                continue
+            try:
+                dest_season.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(video), str(target))
+            except OSError as exc:
+                LOG.warning('reorganize: 移动失败 %s: %s', video, exc)
+                moved_all = False
+                continue
+            moved_any = True
+            summary['merged_files'] += 1
+            old_nfo = video.with_suffix('.nfo')
+            new_nfo = target.with_suffix('.nfo')
+            try:
+                if old_nfo.is_file() and not new_nfo.exists():
+                    shutil.move(str(old_nfo), str(new_nfo))
+                elif not new_nfo.exists():
+                    stub = Album(gid, group['category']['name'], group['title'],
+                                 '', 0, [], len(group['episodes']), False, '')
+                    write_episode_nfo(new_nfo, stub,
+                                      Episode(gid, number, f'S01E{number:02d}', ''))
+            except Exception as exc:
+                LOG.debug('reorganize: 剧集 nfo 处理失败 %s: %s', new_nfo, exc)
+        if not moved_all:
+            if moved_any:
+                LOG.warning('reorganize: %s 还有未移走的文件，保留目录', src_dir)
+            return
+        if moved_any:
+            summary['merged_dirs'] += 1
+        if dry_run:
+            summary['removed_dirs'] += 1
+            return
+        if self._cleanup_legacy_album_dir(src_dir):
+            summary['removed_dirs'] += 1
+            if raw_id != gid:
+                self.state.delete_album(raw_id)
+        else:
+            LOG.info('reorganize: %s 仍有其他文件，保留目录', src_dir)
+
+    def _rebuild_group_state(self, group: dict, found: list[dict],
+                             dest_dir: Path) -> None:
+        """按目标目录里的实际文件重建该剧集的 albums/episodes 状态记录。"""
+        gid = group['id']
+        category = group['category']
+        for entry in found:
+            rid = entry['raw_id']
+            if rid == gid or self.state.album_row(rid) is None:
+                continue
+            if self.state.album_row(gid) is None and self.state.rekey_album(rid, gid):
+                continue
+            self.state.delete_album(rid)
+        self.state.clear_episodes(gid)
+        for video in self._video_files(dest_dir):
+            match = self._EPISODE_FILE_RE.search(video.name)
+            if not match:
+                continue
+            try:
+                size = video.stat().st_size
+            except OSError:
+                size = 0
+            self.state.mark_episode(gid, int(match.group(1)), str(video), 'done', size)
+        row = self.state.album_row(gid)
+        episode_count = len(group['episodes'])
+        ended = False
+        if row is not None:
+            episode_count = max(int(row['episode_count'] or 0), episode_count)
+            ended = bool(row['ended'])
+        self.state.upsert_album(gid, category['name'], group['title'],
+                                episode_count, ended, str(dest_dir))
+        nfo = dest_dir / 'tvshow.nfo'
+        if nfo.is_file():
+            update_tvshow_category(nfo, category['name'])
+        else:
+            stub = Album(gid, category['name'], group['title'], '', 0, [],
+                         episode_count, ended, '')
+            write_tvshow_nfo(nfo, stub)
+
+    def reorganize(self, *, dry_run: bool = False) -> dict:
+        """按当前配置的分类重建媒体库目录结构。
+
+        - 先按配置顺序拉全部分类；任一分类失败就中止，避免半套分类把剧集
+          挪到错误的库目录。
+        - 扫描媒体根下所有库目录里的 ``[huangguo-*]`` 剧集目录，按 剧集 ID /
+          视频 ID / 剧名 匹配到当前分类。
+        - 把剧集目录移进配置的 ``library`` 目录；同一部剧的多个旧目录（旧站
+          数字 ID 目录、1.3.0 单集目录、新目录）合并为一个，视频按 S01EXX
+          改名，状态库按实际文件重建。
+        - 匹配不到当前任何分类的目录保持原位不动，只在日志里列出。
+        """
+        self._groups.clear()
+        failed: list[str] = []
+        for category in self.config['site']['categories']:
+            try:
+                ids = self._discover_category(category)
+                LOG.info('reorganize: 分类 %s（%s）-> %d 部剧',
+                         category.get('name'), category.get('path'), len(ids))
+            except Exception as exc:
+                failed.append(f"{category.get('name')}（{category.get('path')}）: {exc}")
+                LOG.error('reorganize: 分类 %s（%s）获取失败: %s',
+                          category.get('name'), category.get('path'), exc)
+        if failed:
+            raise RuntimeError('重建分类中止：有分类获取失败，为避免把剧集归错类，'
+                               '本次没有移动任何文件。' + '；'.join(failed))
+
+        groups = dict(self._groups)
+        video_map: dict[str, str] = {}
+        title_keys: dict[str, set[str]] = {}
+        for gid, group in groups.items():
+            for entry in group['episodes']:
+                video_map[str(entry['video_id'])] = gid
+            for text in [group['title'], *(e.get('series_text') or ''
+                                           for e in group['episodes'])]:
+                key = title_key(text)
+                if key:
+                    title_keys.setdefault(key, set()).add(gid)
+
+        dirs = self._iter_album_dirs()
+        by_group: dict[str, list[dict]] = {}
+        unmatched: list[dict] = []
+        for entry in dirs:
+            gid = self._match_group_id(entry['title'], entry['raw_id'], groups,
+                                       video_map, title_keys)
+            if gid is None:
+                unmatched.append(entry)
+            else:
+                by_group.setdefault(gid, []).append(entry)
+
+        summary = {
+            'dry_run': dry_run,
+            'groups': len(groups),
+            'dirs': len(dirs),
+            'moved_dirs': 0,
+            'merged_dirs': 0,
+            'merged_files': 0,
+            'removed_dirs': 0,
+            'unmatched': [f"{d['library']}/{d['path'].name}" for d in unmatched],
+            'categories': {},
+        }
+
+        for gid, found in by_group.items():
+            group = groups[gid]
+            category = group['category']
+            lib_name = sanitize_filename(category['library'])
+            target_lib = self.root / lib_name
+            series_dirs = [d for d in found if d['raw_id'] not in video_map]
+            in_target = [d for d in series_dirs if d['path'].parent == target_lib]
+            if in_target:
+                canonical = in_target[0]
+            elif series_dirs:
+                canonical = max(series_dirs,
+                                key=lambda d: (len(self._video_files(d['path'])),
+                                               title_key(d['title']) == title_key(group['title'])))
+            else:
+                canonical = None
+
+            if canonical is not None:
+                dest_dir = target_lib / canonical['path'].name
+                if canonical['path'] == dest_dir:
+                    sources = [d for d in found if d is not canonical]
+                elif dest_dir.exists():
+                    # 目标库已有同名目录（异常情况）：已存在的当目标，canonical 也并入
+                    LOG.warning('reorganize: 目标目录已存在，改为合并 %s', dest_dir)
+                    sources = [d for d in found if d is not canonical] + [canonical]
+                else:
+                    LOG.info('reorganize: 归类目录 %s/%s -> %s/%s',
+                             canonical['library'], canonical['path'].name,
+                             lib_name, dest_dir.name)
+                    summary['moved_dirs'] += 1
+                    if not dry_run:
+                        target_lib.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(canonical['path']), str(dest_dir))
+                    sources = [d for d in found if d is not canonical]
+            else:
+                dest_dir = target_lib / f'{sanitize_filename(group["title"])} [huangguo-{gid}]'
+                LOG.info('reorganize: 新建剧集目录 %s/%s', lib_name, dest_dir.name)
+                if not dry_run:
+                    (dest_dir / 'Season 01').mkdir(parents=True, exist_ok=True)
+                sources = list(found)
+
+            dest_season = dest_dir / 'Season 01'
+            for source in sources:
+                if source['path'] == dest_dir:
+                    continue
+                self._merge_album_dir_into(source, group, dest_dir, dest_season,
+                                           video_map, dry_run, summary)
+            if not dry_run:
+                self._rebuild_group_state(group, found, dest_dir)
+            summary['categories'][category['name']] = \
+                summary['categories'].get(category['name'], 0) + 1
+
+        if unmatched:
+            sample = '、'.join(f"{d['library']}/{d['path'].name}" for d in unmatched[:8])
+            LOG.warning('reorganize: %d 个目录不在当前配置的分类里，保持原位: %s%s',
+                        len(unmatched), sample, ' …' if len(unmatched) > 8 else '')
+        LOG.info('reorganize%s finished: groups=%d dirs=%d moved=%d merged_dirs=%d '
+                 'merged_files=%d removed_dirs=%d unmatched=%d per_category=%s',
+                 ' (dry-run)' if dry_run else '', summary['groups'], summary['dirs'],
+                 summary['moved_dirs'], summary['merged_dirs'], summary['merged_files'],
+                 summary['removed_dirs'], len(summary['unmatched']), summary['categories'])
+        return summary
 
     def sync_album(self, album_id: str, category: dict, *,
                    metadata_only: bool = False,
@@ -694,6 +1031,10 @@ def main() -> int:
     parser.add_argument('--max-albums', type=int)
     parser.add_argument('--max-episodes', type=int)
     parser.add_argument('--rebuild-covers', action='store_true')
+    parser.add_argument('--reorganize', action='store_true',
+                        help='按当前分类重建本地媒体库：旧目录归类、合并重复剧集目录、重建状态')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='配合 --reorganize 只打印计划，不移动文件也不改状态库')
     parser.add_argument('--scan-existing', action='store_true',
                         help='扫描媒体目录，将已有视频注册到状态库')
     parser.add_argument('--json', action='store_true')
@@ -745,6 +1086,16 @@ def main() -> int:
         client.close()
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result['failed'] == 0 else 1
+
+    if args.reorganize:
+        archiver = Archiver(config)
+        try:
+            summary = archiver.reorganize(dry_run=args.dry_run)
+        finally:
+            archiver.close()
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
 
     archiver = Archiver(config)
     try:

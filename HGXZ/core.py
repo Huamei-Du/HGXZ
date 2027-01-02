@@ -563,6 +563,34 @@ def write_tvshow_nfo(path: Path, album: Album) -> None:
     _write_xml(path, root)
 
 
+def update_tvshow_category(path: Path, category: str) -> None:
+    """把已有 tvshow.nfo 的首个 <genre>（分类）改成新分类，其余标签保留。
+
+    只在重新归类时用；不重建整个 NFO，避免把站点抓来的简介/标签覆盖成空。
+    """
+    if not path.is_file() or not category:
+        return
+    try:
+        tree = ElementTree()
+        root = tree.parse(path)
+    except Exception:
+        return
+    genres = root.findall('genre')
+    if genres:
+        if (genres[0].text or '') != category:
+            genres[0].text = category
+        # 去掉与分类名重复的 genre 节点（分类名本身也在 tags 里时会有两条）
+        seen_category = False
+        for node in list(genres):
+            if (node.text or '').strip() == category:
+                if seen_category:
+                    root.remove(node)
+                seen_category = True
+    else:
+        _sub(root, 'genre', category)
+    _write_xml(path, root)
+
+
 def write_episode_nfo(path: Path, album: Album, episode: Episode) -> None:
     root = Element('episodedetails')
     _sub(root, 'title', episode.title)

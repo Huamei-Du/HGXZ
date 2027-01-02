@@ -218,6 +218,7 @@ header .container{display:flex;align-items:center;justify-content:space-between;
     </div>
     <div class="header-actions">
       <button class="btn btn-ghost" id="btn-scan">📂 扫描已有</button>
+      <button class="btn btn-ghost" id="btn-reorg">🗂 重建分类</button>
       <button class="btn btn-primary" id="btn-sync">🔄 立即同步</button>
     </div>
   </div>
@@ -667,6 +668,14 @@ document.getElementById('btn-scan').addEventListener('click', async () => {
   try {
     await api('/api/scan-existing', {method: 'POST'});
     toast('扫描已开始，可在日志页查看进度');
+    updateSync({running: true, last_sync: null, last_error: null});
+  } catch(e) { toast('启动失败：' + e.message, true); }
+});
+document.getElementById('btn-reorg').addEventListener('click', async () => {
+  if (!confirm('按当前 config 里的分类重建媒体库目录：\n· 把已下载的剧集目录移进对应分类文件夹\n· 合并同一部剧的重复/旧目录\n· 按实际文件重建状态库\n\n确定开始？')) return;
+  try {
+    await api('/api/reorganize', {method: 'POST'});
+    toast('重建分类已开始，可在日志页查看进度');
     updateSync({running: true, last_sync: null, last_error: null});
   } catch(e) { toast('启动失败：' + e.message, true); }
 });

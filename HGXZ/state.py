@@ -124,6 +124,14 @@ class StateDB:
             ''', (album_id, episode, path, status, self._now(), max(0, int(size_bytes))))
             self.conn.commit()
 
+    def clear_episodes(self, album_id) -> int:
+        """清掉一张专辑的全部剧集记录（重建分类后按实际文件重新登记）。"""
+        album_id = str(album_id)
+        with self._lock:
+            cur = self.conn.execute('DELETE FROM episodes WHERE album_id=?', (album_id,))
+            self.conn.commit()
+            return cur.rowcount
+
     def episode_done(self, album_id, episode: int) -> bool:
         with self._lock:
             row = self.conn.execute(

@@ -63,7 +63,7 @@ print(d['http_version'], d['tls']['ja4'])"
 
 | 环节 | 新站做法 |
 |------|----------|
-| 分类 | 分类就是标签，`site.categories[].path` 写成 `/tags/<slug>`（如 `/tags/aimanjud`），也接受直接写 slug 或 24 位标签 id |
+| 分类 | 分类就是标签，`site.categories[].path` 写成 `/tags/<slug>`（如 `/tags/aimj`），也接受直接写 slug 或 24 位标签 id。站点会改 slug（如 AI漫剧 `aimanjud` → `aimj`）；旧 slug 失效时，1.4.0 起会按配置里的 `name` 在标签列表里自动匹配并打警告日志 |
 | 接口域 | 在单独的 CloudFront 主机上（`site.api_base`，默认 `https://dqsibjrdsxx5r.cloudfront.net`），前缀 `/api/app/officialWebsite` |
 | 列表 | `GET /tag/<slug>` 拿标签 id → `GET /video/list?type=4&id=<tagId>&pageNumber=N&pageSize=20`，按 `hasNext` 自动翻页 |
 | 详情 | `GET /video/<24位id 或 seoSlug>`，标题、简介、标签、集数、封面都在 JSON 里 |
@@ -100,6 +100,20 @@ print(d['http_version'], d['tls']['ja4'])"
   `剧名 [huangguo-旧ID]` 目录，命中就接管并改挂到新 ID（状态库同步迁移），
   不会在 Emby 里躺两份。状态库若还是旧的数字主键表，启动时会自动整表迁成
   TEXT 主键，不用手动删库。
+- **按新分类重建本地媒体库（1.4.0）**：改了分类（比如从旧站两个库改成
+  `AI漫剧` / `黄果短剧`）之后，点 WebUI 顶部 **🗂 重建分类**，或执行
+  `python -m HGXZ.cli --config /config/config.json --reorganize`，会把媒体
+  根下所有 `[huangguo-*]` 剧集目录按当前分类重新归纳：
+  - 先按配置顺序拉全部分类；**任一分分类拉取失败就整体中止**，不会把剧集挪错；
+  - 用 剧集 ID / 视频 ID / 剧名 匹配当前站点的剧集，把目录移进该分类
+    `library` 指定的媒体库目录；
+  - 同一部剧的多个旧目录（旧站数字 ID 目录、1.3.0 单集目录、新目录）合并成
+    一个，视频统一改名 `剧名.S01EXX`，旧目录清空后删除，状态库按实际文件重建；
+  - 匹配不到当前任何分类的目录（站点已下架的老剧等）**保持原位不动**，日志
+    里以 `reorganize: N 个目录不在当前配置的分类里` 列出；
+  - 加 `--dry-run`（或 WebUI 的 `/api/reorganize?dry_run=true`）只打印计划，
+    不移动文件也不改状态库。重复执行是幂等的；目标已存在同名集文件时保留两份、
+    不覆盖，并在日志里警告。
 - **地区限制**：新旧域名的前台都在 CloudFront 后面，大陆出口（包括走国内代理
   节点）返回 403 `Request blocked`。需要在代理上选**海外节点**（韩国/日本/
   新加坡/美国等），或在能直连海外的时间段跑。
@@ -297,6 +311,8 @@ INFO WebUI starting on port 8099
 
 - **🔄 立即同步** — 全量遍历所有分类并下载新增剧集
 - **📂 扫描已有** — 扫描媒体目录，把已存在的视频注册进状态库（不会重复下载）
+- **🗂 重建分类** — 按当前 config 的分类重新归纳已下载的剧集目录：移进对应
+  分类文件夹、合并同一部剧的重复/旧目录、按实际文件重建状态库（先弹确认框）
 
 > 同步进行中时按钮自动禁用，定时任务与手动同步互斥，不会并发下载同一集。
 
@@ -324,6 +340,10 @@ python -m HGXZ.cli --config /config/config.json --scan-existing
 
 # 重建缺失或损坏的封面
 python -m HGXZ.cli --config /config/config.json --rebuild-covers
+
+# 按当前 config 的分类重新归纳本地媒体库（先加 --dry-run 可只看计划）
+python -m HGXZ.cli --config /config/config.json --reorganize --dry-run
+python -m HGXZ.cli --config /config/config.json --reorganize
 
 # 限制范围，便于调试
 python -m HGXZ.cli --config /config/config.json --max-albums 3 --max-episodes 2
@@ -357,7 +377,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
     "timeout": 30,
     "browser": { "profile": "chrome" },
     "categories": [
-      { "name": "AI漫剧", "path": "/tags/aimanjud", "library": "AI漫剧" },
+      { "name": "AI漫剧", "path": "/tags/aimj", "library": "AI漫剧" },
       { "name": "黄果短剧", "path": "/tags/hgdj", "library": "黄果短剧" }
     ]
   },
@@ -384,7 +404,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 | `site.timeout` | 单次请求超时（秒） | `30` |
 | `site.browser.profile` | 伪装用的浏览器指纹：`chrome` / `chrome142` / `chrome136` / `chrome131`（与站点过不去时可换一个试试） | `chrome` |
 | `site.browser.proxy` | 可选，单独给抓取会话指定代理（如 `http://192.168.1.2:7890`）；留空则沿用 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量 | 空 |
-| `site.categories` | 抓取的标签分类与对应生成的 Emby 媒体库目录名；`path` 写 `/tags/<slug>`（也接受 slug 或 24 位标签 id）。站内常见标签：`/tags/aimanjud`（AI漫剧）、`/tags/hgdj`（黄果短剧）、`/tags/huangguo`（黄果原创）、`/tags/guoguonvshen`（果果女神） | — |
+| `site.categories` | 抓取的标签分类与对应生成的 Emby 媒体库目录名；`path` 写 `/tags/<slug>`（也接受 slug 或 24 位标签 id）。站内常见标签：`/tags/aimj`（AI漫剧）、`/tags/hgdj`（黄果短剧）、`/tags/huangguo`（黄果原创）、`/tags/guoguonvshen`（果果女神）。同一个剧可能带多个标签，按配置里的先后顺序先到先得。`library` 是 `<download.root>` 下的子目录名，改完可用「重建分类」把旧目录归过去 | — |
 | `download.root` | 视频下载根目录（对应容器内 `/media`） | `/media` |
 | `download.retries` | 单集重试次数 | `3` |
 | `download.minimum_duration` | 视频最短有效时长（秒），过滤无效视频（建议 3 秒以兼容短花絮） | `3` |
@@ -435,7 +455,8 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 | 启动日志的 `出站代理` 和自己想的不一样 | 该行会说明代理来自 `config.json` 还是环境变量。若显示「直连」而你以为配了，检查变量名是否为 `HTTP_PROXY`/`HTTPS_PROXY`，以及是否写在了 compose 的 `environment` 里 |
 | 容器启动后立即退出并报 JSON 解析错误 | `config.json` 内容不合法或为空文件。检查文件是否为合法 JSON |
 | 日志出现 `SSL: WRONG_VERSION_NUMBER`，或**所有**地址都返回 `HTTP 404` | DNS 污染。确认 `HTTP_PROXY`/`HTTPS_PROXY` 已设置为局域网代理，且 `NO_PROXY` **不要**包含 `huangguo.com`、`dqsibjrdsxx5r.cloudfront.net` |
-| 分类报「没有返回任何作品」/「未找到分类」 | 新站分类是标签，`site.categories[].path` 要写 `/tags/<slug>`（如 `/tags/aimanjud`），旧的 `/ai-duanju/`、`/ai-manju/` 在新站已不存在。分类 slug 可在网站「分类/标签」页面的地址栏里看到，或直接填标签的 24 位 id |
+| 分类报「没有返回任何作品」/「未找到分类」 | 新站分类是标签，`site.categories[].path` 要写 `/tags/<slug>`（如 `/tags/aimj`），旧的 `/ai-duanju/`、`/ai-manju/` 在新站已不存在。分类 slug 会随站点改版变化（AI漫剧的 `aimanjud` 已改成 `aimj`）；1.4.0 起 slug 失效时会按配置的 `name` 自动匹配并打警告日志，看到 `分类 '…' 的地址 /tags/… 已失效…按分类名匹配到 /tags/…` 顺手把 config 里的 `path` 改成日志给的地址即可。slug 可在网站分类页地址栏里看到，或直接填标签的 24 位 id |
+| 之前下载的剧集还躺在旧分类目录 / 换了分类配置 | 升级 1.4.0 后在 WebUI 点顶部 **🗂 重建分类**（或 `docker exec HGXZ python -m HGXZ.cli --config /config/config.json --reorganize`）。它会按当前 config 的 `categories[].library` 把 `<媒体根>/<旧库>/剧名 [huangguo-…]` 移进对应新库目录，合并同一部剧的旧站数字 ID 目录 / 1.3.0 单集目录，并重建状态库。想先看计划加 `--dry-run`。日志里 `N 个目录不在当前配置的分类里` 的是站点已下架/匹配不到的老剧，保持原位；要一起归进某库可在 config 里补对应分类标签后再跑一次 |
 | 日志出现 `新站接口密文解密失败` / `缺少 cryptography` | 容器里没装 `cryptography`，重新 `docker pull` 新镜像即可（1.3.0 起依赖） |
 | 目录变成每个视频一个文件夹 / 每集一个目录 | 1.3.0 的临时问题：新站每条视频是一集，当时按视频建了目录。1.3.1 起按剧名归组（每部剧一个目录、集号放进 S01EXX），并会把 1.3.0 建的单集目录自动合并进对应剧集目录。升级后拉新镜像重启即可，无需手动搬文件；WebUI 里旧的单集记录会被清掉 |
 | 每部剧只下到 1 集 | 新站官网每条视频只开放一集（其余集数需要 App），且同一部剧的不同集在站内是不同视频；1.3.1 会按标题把同名剧的多集合并到同一目录，但官网没放出的集（或标题里完全没写剧名的）仍下不到 |

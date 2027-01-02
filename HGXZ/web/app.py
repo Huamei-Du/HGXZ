@@ -170,6 +170,22 @@ def create_app() -> FastAPI:
             return JSONResponse({'error': '同步正在进行中'}, 409)
         return {'status': 'started'}
 
+    @app.post('/api/reorganize')
+    async def reorganize_api(dry_run: bool = False):
+        """按当前配置的分类重建媒体库目录：旧目录归类、合并重复剧集目录。"""
+        if not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        archiver = _archiver_ref[0]
+
+        def work():
+            result = archiver.reorganize(dry_run=dry_run)
+            LOG.info('reorganize result: %s',
+                     {k: v for k, v in result.items() if k != 'unmatched'})
+
+        if not _start_background('reorganize', work):
+            return JSONResponse({'error': '同步正在进行中'}, 409)
+        return {'status': 'started', 'dry_run': dry_run}
+
     @app.get('/api/logs')
     async def get_logs(n: int = Query(200, ge=1, le=2000)):
         if not _log_buffer:

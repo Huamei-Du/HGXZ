@@ -44,8 +44,9 @@ _API_PREFIX = '/api/app/officialWebsite'
 _DECRYPT_KEY = b'65dc07d1b7915c6b2937432b091837a7'
 
 _KNOWN_CATEGORY_HINT = (
-    '新站分类地址形如 /tags/<slug>，例如 /tags/aimanjud（AI漫剧）、'
-    '/tags/hgdj（黄果短剧）、/tags/huangguo（黄果原创）、/tags/guoguonvshen（果果女神）'
+    '新站分类地址形如 /tags/<slug>，例如 /tags/aimj（AI漫剧）、'
+    '/tags/hgdj（黄果短剧）、/tags/huangguo（黄果原创）、/tags/guoguonvshen（果果女神）。'
+    'slug 会随站点改版变更（如 AI漫剧曾用过 aimanjud），地址失效时可按配置的 name 自动匹配'
 )
 
 
@@ -120,6 +121,7 @@ class HuangguoClient:
         self._last_request = 0.0
         self._details: dict[str, dict] = {}
         self._tags: dict[str, dict] = {}
+        self._categories: list[dict] | None = None
 
     @property
     def user_agent(self) -> str:
@@ -160,17 +162,92 @@ class HuangguoClient:
                 raise RuntimeError(f'新站接口密文解密失败（{path}）: {exc}') from None
         return data
 
-    def tag(self, slug: str) -> dict:
+    def categories(self) -> list[dict]:
+        """站点全部分类/标签（``/category?type=1``，含 children 展平）。"""
+        if self._categories is None:
+            data = self._api('/category', {'type': 1})
+            if isinstance(data, dict):
+                items = data.get('list') or data.get('data') or []
+            elif isinstance(data, list):
+                items = data
+            else:
+                items = []
+            flat: list[dict] = []
+
+            def walk(nodes) -> None:
+                for node in nodes or []:
+                    if isinstance(node, dict):
+                        flat.append(node)
+                        walk(node.get('children') or [])
+
+            walk(items)
+            self._categories = flat
+        return self._categories
+
+    @staticmethod
+    def _norm_name(value: str) -> str:
+        return re.sub(r'[\s\u3000\-_·・/、|]+', '', str(value or '')).lower()
+
+    def _recover_tag(self, slug: str, name: str, error: Exception) -> dict | None:
+        """``/tag/<slug>`` 失效（站点改了 slug）时按标签列表兜底匹配。
+
+        先按 slug/id 找，找不到再按配置里的分类名（name）找；只有唯一命中
+        才采用，避免把内容抓错分类。
+        """
+        try:
+            categories = self.categories()
+        except Exception as list_exc:
+            LOG.debug('标签列表也取不到，无法兜底匹配分类 %s: %s', slug, list_exc)
+            return None
+        slug_n = self._norm_name(slug)
+        for item in categories:
+            if self._norm_name(item.get('seoSlug')) == slug_n or str(item.get('id')) == str(slug):
+                LOG.warning('分类 slug /tags/%s 已失效（%s），按标签列表匹配到 /tags/%s（%s）',
+                            slug, error, item.get('seoSlug'), item.get('name'))
+                return item
+        name_n = self._norm_name(name)
+        if not name_n:
+            return None
+        exact = [c for c in categories if self._norm_name(c.get('name')) == name_n]
+        candidates = exact
+        if not candidates:
+            candidates = []
+            for c in categories:
+                cname = self._norm_name(c.get('name'))
+                if len(cname) >= 2 and len(name_n) >= 2 and \
+                        (cname in name_n or name_n in cname):
+                    candidates.append(c)
+        if len(candidates) == 1:
+            item = candidates[0]
+            LOG.warning('分类 %r 的地址 /tags/%s 已失效（%s），按分类名匹配到 /tags/%s（%s）；'
+                        '建议把 config.json 里的 path 改成 /tags/%s',
+                        name or slug, slug, error, item.get('seoSlug'), item.get('name'),
+                        item.get('seoSlug'))
+            return item
+        return None
+
+    def tag(self, slug: str, name: str = '') -> dict:
         slug = str(slug).strip('/')
         if slug not in self._tags:
-            data = self._api('/tag/' + quote(slug, safe=''))
+            try:
+                data = self._api('/tag/' + quote(slug, safe=''))
+            except Exception as exc:
+                data = self._recover_tag(slug, name, exc)
+                if data is None:
+                    raise
             if not isinstance(data, dict) or not data.get('id'):
                 raise RuntimeError(f'未找到标签 {slug}')
             self._tags[slug] = data
+            if data.get('seoSlug'):
+                # 同一个标签用旧 slug 查过之后，也缓存到当前有效 slug 上
+                self._tags.setdefault(str(data['seoSlug']), data)
         return self._tags[slug]
 
-    def category_videos(self, path: str) -> list[dict]:
-        """按配置的分类地址翻完所有分页，返回视频条目（含 id / seoSlug / title）。"""
+    def category_videos(self, path: str, name: str = '') -> list[dict]:
+        """按配置的分类地址翻完所有分页，返回视频条目（含 id / seoSlug / title）。
+
+        ``name`` 是配置里的分类名，仅用作 slug 失效时的兜底匹配。
+        """
         text = str(path or '').strip()
         slug = text.strip('/')
         match = re.match(r'^(?:tags?|category)/(.+)$', slug)
@@ -183,7 +260,7 @@ class HuangguoClient:
             tag_id = slug                     # 直接配 24 位标签 id 也允许
         else:
             try:
-                tag_id = str(self.tag(slug).get('id') or '')
+                tag_id = str(self.tag(slug, name=name).get('id') or '')
             except Exception as exc:
                 raise RuntimeError(f'未找到分类 {path}：{exc}；{_KNOWN_CATEGORY_HINT}') from None
         videos: list[dict] = []
